@@ -165,6 +165,16 @@ def create_app() -> FastAPI:
     app.include_router(lensy.router, prefix="/api/v1")
     app.include_router(internal.router, prefix="/api/v1")
 
+    @app.get("/", tags=["Health"])
+    async def root() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "app": settings.APP_NAME,
+            "version": "1.0.0",
+            "health": "/health",
+            "docs": "/docs",
+        }
+
     @app.get("/health", tags=["Health"])
     async def health_check() -> dict[str, Any]:
         return {

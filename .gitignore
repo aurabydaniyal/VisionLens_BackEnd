@@ -22,7 +22,7 @@ htmlcov/
 *.sqlite3
 *.db
 *.log
-models/
+/models/
 *.onnx
 
 # OS & Editor artifacts

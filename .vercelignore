@@ -19,7 +19,7 @@ htmlcov
 .env.*
 tests/
 readme/
-models/
+/models/
 *.onnx
 *.sqlite3
 *.db

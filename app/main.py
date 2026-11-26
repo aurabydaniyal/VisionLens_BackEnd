@@ -44,11 +44,16 @@ async def _bootstrap_db_serverless() -> None:
                     row = (await sess.execute(text("SELECT 1 FROM documents WHERE id = 1"))).scalar()
                     return row == 1
 
-            if await asyncio.wait_for(_fast_check(), timeout=7.0):
+            if await asyncio.wait_for(_fast_check(), timeout=3.5):
                 _db_bootstrapped = True
                 logger.info("Serverless fast-path DB check passed (Row #1 present).")
                 return
+        except TimeoutError:
+            # Never stall a Vercel cold start for 25s on a transient DB pooler handshake spike
+            logger.warning("Serverless fast-path DB check timed out; deferring bootstrap for fast cold start.")
+            return
         except Exception:
+            # Fresh DB (table missing) -> fall through to one-time bootstrap below
             pass
 
     for attempt in range(1, 3):

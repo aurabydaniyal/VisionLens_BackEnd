@@ -1,0 +1,139 @@
+"""VisionLens V1 FastAPI Application Entrypoint."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import FastAPI, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from app.api.deps import APIError
+from app.api.v1 import auth, lensy, user, vision
+from app.core.config import get_settings
+from app.core.database import dispose_engine, init_db, seed_system_rules_document
+from app.core.redis_client import redis_manager
+from app.services.retention_worker import retention_worker_loop
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("visionlens")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Startup: init DB + pgvector, seed backend/rules.md Row #1, connect Redis, start retention worker."""
+    stop_event = asyncio.Event()
+    worker_task: asyncio.Task[None] | None = None
+
+    await init_db()
+    await seed_system_rules_document()
+    await redis_manager.connect()
+    worker_task = asyncio.create_task(retention_worker_loop(stop_event))
+    logger.info("VisionLens V1 backend startup complete.")
+
+    try:
+        yield
+    finally:
+        stop_event.set()
+        if worker_task is not None:
+            worker_task.cancel()
+            try:
+                await worker_task
+            except asyncio.CancelledError:
+                pass
+        await redis_manager.close()
+        await dispose_engine()
+        logger.info("VisionLens V1 backend shutdown complete.")
+
+
+def create_app() -> FastAPI:
+    settings = get_settings()
+    app = FastAPI(
+        title=settings.APP_NAME,
+        description="VisionLens V1 — See the World. Understand Everything.",
+        version="1.0.0",
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins_list,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "Accept"],
+    )
+
+    @app.middleware("http")
+    async def security_headers_middleware(request: Request, call_next: Any):
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        return response
+
+    @app.exception_handler(APIError)
+    async def api_error_handler(_request: Request, exc: APIError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "detail": exc.detail,
+                "code": exc.code,
+                "upgrade_required": exc.upgrade_required,
+            },
+            headers=exc.headers,
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error_handler(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        first = exc.errors()[0] if exc.errors() else {}
+        loc = ".".join(str(x) for x in first.get("loc", []))
+        msg = first.get("msg", "Invalid request payload.")
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": f"{loc}: {msg}" if loc else msg,
+                "code": "VALIDATION_ERROR",
+                "upgrade_required": False,
+            },
+        )
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
+        logger.exception("Unhandled application error: %s", type(exc).__name__)
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "detail": "Service temporarily unavailable. Please try again shortly.",
+                "code": "SERVICE_UNAVAILABLE",
+                "upgrade_required": False,
+            },
+        )
+
+    # Mount /api/v1 routers
+    app.include_router(auth.router, prefix="/api/v1")
+    app.include_router(user.router, prefix="/api/v1")
+    app.include_router(vision.router, prefix="/api/v1")
+    app.include_router(lensy.router, prefix="/api/v1")
+
+    @app.get("/health", tags=["Health"])
+    async def health_check() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "app": settings.APP_NAME,
+            "version": "1.0.0",
+            "ephemeral_ram_vision": True,
+        }
+
+    return app
+
+
+app = create_app()

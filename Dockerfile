@@ -11,11 +11,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install minimal system dependencies for headless OpenCV, ONNX Runtime, and health checks
+# Install minimal system dependencies for headless OpenCV and health checks
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libglib2.0-0 \
     libgl1 \
-    libgomp1 \
     curl \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*

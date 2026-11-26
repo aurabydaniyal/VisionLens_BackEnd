@@ -29,10 +29,28 @@ _db_bootstrapped = False
 
 
 async def _bootstrap_db_serverless() -> None:
-    """Lightweight serverless DB + Row #1 bootstrap (runs once per warm container)."""
+    """Fast serverless DB check: skips redundant DDL on Vercel when Row #1 already exists (~150ms)."""
     global _db_bootstrapped
     if _db_bootstrapped:
         return
+    import os
+    from sqlalchemy import text
+    from app.core.database import get_session_factory
+
+    if os.getenv("VERCEL"):
+        try:
+            async def _fast_check() -> bool:
+                async with get_session_factory()() as sess:
+                    row = (await sess.execute(text("SELECT 1 FROM documents WHERE id = 1"))).scalar()
+                    return row == 1
+
+            if await asyncio.wait_for(_fast_check(), timeout=7.0):
+                _db_bootstrapped = True
+                logger.info("Serverless fast-path DB check passed (Row #1 present).")
+                return
+        except Exception:
+            pass
+
     for attempt in range(1, 3):
         try:
             await asyncio.wait_for(init_db(), timeout=10.0)

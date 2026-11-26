@@ -125,17 +125,18 @@ async def request_login_otp(
 
     otp_code = generate_otp()
     otp_digest = hash_otp(email, otp_code)
-    await redis_manager.store_otp(email, otp_digest, settings.OTP_EXPIRE_SECONDS)
 
     try:
         dev_otp = await send_otp_email(email, otp_code)
     except EmailDeliveryUnavailableError:
-        await redis_manager.clear_otp(email)
         raise APIError(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=get_localized_message("email_delivery_unavailable", user.output_language),
             code="EMAIL_DELIVERY_UNAVAILABLE",
         )
+
+    # Start the 40-second OTP validity window AFTER Brevo accepts delivery so email latency never steals user time
+    await redis_manager.store_otp(email, otp_digest, settings.OTP_EXPIRE_SECONDS)
 
     return OTPRequestResponse(
         message="OTP sent",

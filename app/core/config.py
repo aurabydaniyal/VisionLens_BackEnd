@@ -16,6 +16,13 @@ logger = logging.getLogger(__name__)
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
+# Ensure writable /tmp cache paths for read-only serverless filesystems (Vercel)
+os.environ.setdefault("TMPDIR", "/tmp")
+os.environ.setdefault("YOLO_CONFIG_DIR", "/tmp/ultralytics")
+os.environ.setdefault("HF_HOME", "/tmp/hf")
+os.environ.setdefault("MPLCONFIGDIR", "/tmp/mpl")
+os.environ.setdefault("XDG_CACHE_HOME", "/tmp/.cache")
+
 
 class Settings(BaseSettings):
     """Centralized VisionLens V1 configuration loaded from environment variables."""
@@ -34,11 +41,18 @@ class Settings(BaseSettings):
     JWT_EXPIRE_DAYS: int = 5
     OTP_EXPIRE_SECONDS: int = 40
     PLUS_SECRET_CODE: str = "VISIONLENS_PLUS_2026"
+    CRON_SECRET: str = ""
     DEV_OTP_BYPASS: bool = False
     CORS_ORIGINS: str = "http://localhost:5173,http://localhost:3000"
 
     # --- Supabase PostgreSQL (port 5432) + pgvector ---
-    DATABASE_URL: str = "sqlite+aiosqlite:///./visionlens_dev.db"
+    DATABASE_URL: str = Field(
+        default_factory=lambda: (
+            "sqlite+aiosqlite:////tmp/visionlens_dev.db"
+            if os.getenv("VERCEL")
+            else "sqlite+aiosqlite:///./visionlens_dev.db"
+        )
+    )
 
     # --- Upstash Redis Cache ---
     REDIS_URL: str = ""
@@ -55,27 +69,27 @@ class Settings(BaseSettings):
     LARA_ACCESS_KEY_ID: str = ""
     LARA_ACCESS_KEY_SECRET: str = ""
 
-    # --- Email OTP Delivery (GMAIL_APP_PASSWORD is optional) ---
+    # --- Email OTP Delivery (GMAIL_APP_PASSWORD IS OPTIONAL) ---
     BREVO_API_KEY: str = ""
     SENDER_EMAIL: str = ""
     GMAIL_APP_PASSWORD: str = ""
 
     # --- Local ONNX / Knowledge Base Paths ---
     YOLO_MODEL_PATH: str = Field(
-        default_factory=lambda: os.getenv("YOLO_MODEL_PATH", "/app/models/yolov8n.onnx")
+        default_factory=lambda: os.getenv("YOLO_MODEL_PATH", "/tmp/yolov8n.onnx")
     )
     RULES_MD_PATH: str = Field(default_factory=lambda: str(BACKEND_ROOT / "rules.md"))
 
-    # --- Quotas, Retention & Upload Limits ---
+    # --- Quotas, Retention & Serverless Payload Limits (4.0 MB guard < Vercel 4.5 MB limit) ---
     LITE_DAILY_QUOTA_SECONDS: int = 600
     LITE_QUOTA_BUCKET_SECONDS: int = 10
     LITE_RETENTION_DAYS: int = 5
     PLUS_RETENTION_DAYS: int = 30
+    MAX_PAYLOAD_BYTES: int = 4 * 1024 * 1024  # 4 MB hard request guard
     MAX_FRAME_BYTES: int = 4 * 1024 * 1024  # 4 MB
-    MAX_DOCUMENT_BYTES: int = 10 * 1024 * 1024  # 10 MB
+    MAX_DOCUMENT_BYTES: int = 4 * 1024 * 1024  # 4 MB serverless-safe upload ceiling
     MAX_PDF_PAGES: int = 25
     MAX_USER_DOCUMENTS: int = 10
-    RETENTION_SWEEP_INTERVAL_SECONDS: int = 3600
 
     @field_validator("VISION_CACHE_TTL_SECONDS")
     @classmethod
@@ -158,6 +172,7 @@ class Settings(BaseSettings):
         candidates = [
             self.JWT_SECRET_KEY,
             self.PLUS_SECRET_CODE,
+            self.CRON_SECRET,
             self.GROQ_API_KEY,
             self.GEMINI_API_KEY,
             self.HF_TOKEN,

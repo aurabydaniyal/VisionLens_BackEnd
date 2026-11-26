@@ -13,12 +13,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.deps import APIError
-from app.api.v1 import auth, lensy, user, vision
+from app.api.v1 import auth, internal, lensy, user, vision
 from app.core.config import get_settings
 from app.core.database import dispose_engine, init_db, seed_system_rules_document
 from app.core.http_client import close_http_client, init_http_client
 from app.core.redis_client import redis_manager
-from app.services.retention_worker import retention_worker_loop
 
 logging.basicConfig(
     level=logging.INFO,
@@ -26,52 +25,56 @@ logging.basicConfig(
 )
 logger = logging.getLogger("visionlens")
 
+_db_bootstrapped = False
 
-async def _bootstrap_db_with_retry(max_attempts: int = 3) -> None:
-    """Resilient cold-start DB + rules.md Row #1 bootstrap with exponential backoff."""
-    for attempt in range(1, max_attempts + 1):
+
+async def _bootstrap_db_serverless() -> None:
+    """Lightweight serverless DB + Row #1 bootstrap (runs once per warm container)."""
+    global _db_bootstrapped
+    if _db_bootstrapped:
+        return
+    for attempt in range(1, 3):
         try:
-            await init_db()
-            await seed_system_rules_document()
+            await asyncio.wait_for(init_db(), timeout=10.0)
+            await asyncio.wait_for(seed_system_rules_document(), timeout=12.0)
+            _db_bootstrapped = True
             return
         except Exception as exc:
             logger.warning(
-                "Cold-start DB bootstrap attempt %d/%d failed (%s).",
+                "Serverless DB bootstrap attempt %d/2 failed (%s).",
                 attempt,
-                max_attempts,
                 type(exc).__name__,
             )
-            if attempt < max_attempts:
-                await asyncio.sleep(min(2 * attempt, 6))
-    logger.error("DB bootstrap deferred after %d attempts; server staying alive for /health.", max_attempts)
+            if attempt < 2:
+                await asyncio.sleep(0.5)
+    logger.error("DB bootstrap deferred; container staying live for /health.")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Startup: shared HTTP client, resilient DB + rules.md Row #1 seed, Redis, retention worker."""
-    stop_event = asyncio.Event()
-    worker_task: asyncio.Task[None] | None = None
-
+    """Serverless-safe lifespan: fast startup, zero background loops, sub-500ms SIGTERM shutdown."""
     app.state.http_client = init_http_client()
-    await _bootstrap_db_with_retry(max_attempts=3)
+    await _bootstrap_db_serverless()
     await redis_manager.connect()
-    worker_task = asyncio.create_task(retention_worker_loop(stop_event))
-    logger.info("VisionLens V1 backend startup complete (zero eager ML models loaded).")
+    logger.info("VisionLens V1 serverless startup complete (zero eager ML models loaded).")
 
     try:
         yield
     finally:
-        stop_event.set()
-        if worker_task is not None:
-            worker_task.cancel()
-            try:
-                await worker_task
-            except asyncio.CancelledError:
-                pass
-        await redis_manager.close()
-        await close_http_client()
-        await dispose_engine()
-        logger.info("VisionLens V1 backend shutdown complete.")
+        # Finish teardown strictly under Vercel's 500ms SIGTERM budget
+        async def _teardown() -> None:
+            await asyncio.gather(
+                redis_manager.close(),
+                close_http_client(),
+                dispose_engine(),
+                return_exceptions=True,
+            )
+
+        try:
+            await asyncio.wait_for(_teardown(), timeout=0.35)
+        except asyncio.TimeoutError:
+            pass
+        logger.info("VisionLens V1 serverless shutdown complete.")
 
 
 def create_app() -> FastAPI:
@@ -92,7 +95,23 @@ def create_app() -> FastAPI:
     )
 
     @app.middleware("http")
-    async def security_headers_middleware(request: Request, call_next: Any):
+    async def payload_and_security_headers_middleware(request: Request, call_next: Any):
+        # Enforce strict 4.0 MB payload guard before Vercel's 4.5 MB edge cutoff
+        content_len = request.headers.get("content-length")
+        if content_len:
+            try:
+                if int(content_len) > settings.MAX_PAYLOAD_BYTES:
+                    return JSONResponse(
+                        status_code=413,
+                        content={
+                            "detail": "Request payload exceeds the 4 MB serverless upload limit.",
+                            "code": "PAYLOAD_TOO_LARGE",
+                            "upgrade_required": False,
+                        },
+                    )
+            except ValueError:
+                pass
+
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
@@ -139,11 +158,12 @@ def create_app() -> FastAPI:
             },
         )
 
-    # Mount /api/v1 routers
+    # Mount /api/v1 routers (including Vercel Cron /api/v1/internal/cleanup)
     app.include_router(auth.router, prefix="/api/v1")
     app.include_router(user.router, prefix="/api/v1")
     app.include_router(vision.router, prefix="/api/v1")
     app.include_router(lensy.router, prefix="/api/v1")
+    app.include_router(internal.router, prefix="/api/v1")
 
     @app.get("/health", tags=["Health"])
     async def health_check() -> dict[str, Any]:

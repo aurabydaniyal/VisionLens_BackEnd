@@ -70,8 +70,7 @@ def _get_lingua_detector():
             .with_low_accuracy_mode()
             .build()
         )
-    except Exception as exc:
-        logger.warning("lingua-py unavailable (%s); using Script Guard + heuristics.", type(exc).__name__)
+    except Exception:
         _lingua_detector = None
     return _lingua_detector
 
@@ -136,8 +135,35 @@ def _unicode_script_guard(text: str) -> Optional[LanguageDetectionResult]:
     return None
 
 
+_langdetect_ready = False
+_langdetect_attempted = False
+
+
+ENGLISH_COMMON_WORDS = {
+    "the", "and", "to", "of", "in", "for", "is", "on", "with", "at", "by", "from",
+    "welcome", "exit", "open", "closed", "real", "time", "assistant", "station",
+    "gate", "floor", "warning", "caution", "please", "thank", "you", "this", "that",
+}
+
+
+def _ensure_langdetect() -> bool:
+    """Lazy-init lightweight pure-Python langdetect (~1 MB) with deterministic seed."""
+    global _langdetect_ready, _langdetect_attempted
+    if _langdetect_attempted:
+        return _langdetect_ready
+    _langdetect_attempted = True
+    try:
+        from langdetect import DetectorFactory  # type: ignore[import-untyped]
+
+        DetectorFactory.seed = 0
+        _langdetect_ready = True
+    except Exception:
+        _langdetect_ready = False
+    return _langdetect_ready
+
+
 def detect_language_sync(text: str) -> LanguageDetectionResult:
-    """Fast local language detection (<5ms) via Unicode Script Guard + lingua-py."""
+    """Fast local language detection (<5ms) via Unicode Script Guard + lingua/langdetect."""
     cleaned = (text or "").strip()
     if len(cleaned) < 2:
         return LanguageDetectionResult("unknown", "Unknown", 0.0, [])
@@ -146,6 +172,7 @@ def detect_language_sync(text: str) -> LanguageDetectionResult:
     if script_hit is not None and script_hit.lang not in {"ar"}:
         return script_hit
 
+    # Prefer lingua if installed locally; otherwise use lightweight langdetect (~1 MB on Vercel)
     detector = _get_lingua_detector()
     if detector is not None:
         try:
@@ -173,10 +200,44 @@ def detect_language_sync(text: str) -> LanguageDetectionResult:
         except Exception as exc:
             logger.debug("lingua-py detection fallback: %s", type(exc).__name__)
 
+    if _ensure_langdetect():
+        try:
+            from langdetect import detect_langs  # type: ignore[import-untyped]
+
+            probs = detect_langs(cleaned)
+            if probs:
+                alts = [
+                    {
+                        "lang": p.lang.split("-")[0].lower(),
+                        "score": round(float(p.prob), 3),
+                    }
+                    for p in probs[:3]
+                ]
+                best_lang = str(alts[0]["lang"])
+                best_score = float(alts[0]["score"])
+                if script_hit is not None and script_hit.lang == "ar" and best_lang not in {"ar", "ur", "fa"}:
+                    return script_hit
+                # Guard short English UI/sign strings with brand words from Latin-script false positives
+                words = set(re.findall(r"[a-z]+", cleaned.lower()))
+                en_hits = len(words & ENGLISH_COMMON_WORDS)
+                if best_lang != "en" and en_hits >= 2 and not any(ord(c) > 127 for c in cleaned):
+                    best_lang = "en"
+                    best_score = max(best_score, 0.85)
+                    alts = [{"lang": "en", "score": best_score}, *alts[:2]]
+                if best_score >= 0.3:
+                    return LanguageDetectionResult(
+                        lang=best_lang,
+                        lang_name=get_language_name(best_lang),
+                        confidence=best_score,
+                        alternatives=alts,
+                    )
+        except Exception as exc:
+            logger.debug("langdetect fallback: %s", type(exc).__name__)
+
     if script_hit is not None:
         return script_hit
 
-    # Lightweight ASCII/English heuristic fallback if lingua-py is not installed
+    # Lightweight ASCII/English heuristic fallback
     if LATIN_RANGE.search(cleaned):
         return LanguageDetectionResult("en", "English", 0.72, [{"lang": "en", "score": 0.72}])
 

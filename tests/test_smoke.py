@@ -683,3 +683,29 @@ def test_otp_and_upgrade_rate_limits(client: TestClient):
     assert rl_up.status_code == 429
     assert rl_up.json()["code"] == "UPGRADE_RATE_LIMITED"
 
+
+def test_vercel_cron_cleanup_and_4mb_payload_guard(client: TestClient):
+    # Cron cleanup rejects unauthenticated calls
+    unauth = client.get("/api/v1/internal/cleanup")
+    assert unauth.status_code == 401
+    assert unauth.json()["code"] == "UNAUTHORIZED_CRON"
+
+    # Cron cleanup succeeds with admin secret fallback (or Bearer CRON_SECRET)
+    ok = client.get(
+        "/api/v1/internal/cleanup",
+        headers={"X-Admin-Secret": "TEST_PLUS_SECRET_2026"},
+    )
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["status"] == "ok"
+    assert "purged" in ok.json()
+
+    # 4.0 MB Content-Length middleware guard rejects oversized requests cleanly before Vercel's 4.5 MB edge cutoff
+    too_big = client.post(
+        "/api/v1/auth/register",
+        headers={"Content-Length": str(5 * 1024 * 1024)},
+        content=b"{}",
+    )
+    assert too_big.status_code == 413
+    assert too_big.json()["code"] == "PAYLOAD_TOO_LARGE"
+
+

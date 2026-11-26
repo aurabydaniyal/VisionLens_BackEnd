@@ -266,7 +266,7 @@ async def upload_document(
             raw_bytes = await read_upload_limited(file, settings.MAX_DOCUMENT_BYTES)
         except InvalidImageError:
             raise APIError(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                status_code=413,
                 detail=get_localized_message("file_too_large", current_user.output_language),
                 code="FILE_TOO_LARGE",
             )

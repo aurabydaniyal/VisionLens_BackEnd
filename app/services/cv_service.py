@@ -226,13 +226,32 @@ class YOLOv8nONNXDetector:
         settings = get_settings()
         candidates = [
             Path(settings.YOLO_MODEL_PATH),
+            Path("/tmp/yolov8n.onnx"),
             Path("/app/models/yolov8n.onnx"),
             Path("models/yolov8n.onnx"),
-            Path("/tmp/yolov8n.onnx"),
         ]
         for candidate in candidates:
             if candidate.exists() and candidate.is_file() and candidate.stat().st_size > 100_000:
                 return candidate
+
+        # On read-only serverless (Vercel), lazily cache yolov8n.onnx into ephemeral /tmp once per warm container
+        import os
+
+        if os.getenv("VERCEL"):
+            tmp_target = Path("/tmp/yolov8n.onnx")
+            try:
+                import httpx
+
+                with httpx.Client(timeout=15.0, follow_redirects=True) as client:
+                    resp = client.get(
+                        "https://huggingface.co/Kalray/yolov8/resolve/main/yolov8n.onnx"
+                    )
+                    if resp.status_code == 200 and len(resp.content) > 100_000:
+                        tmp_target.write_bytes(resp.content)
+                        logger.info("Cached yolov8n.onnx lazily into /tmp/yolov8n.onnx.")
+                        return tmp_target
+            except Exception as exc:
+                logger.warning("Lazy /tmp yolov8n.onnx fetch skipped (%s).", type(exc).__name__)
         return None
 
     def _ensure_session(self) -> bool:

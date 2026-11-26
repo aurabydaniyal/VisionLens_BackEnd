@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from uuid import UUID
@@ -26,7 +27,11 @@ from app.schemas.lensy import (
     MoreInfoHandoffRequest,
     MoreInfoHandoffResponse,
 )
-from app.services.cv_service import InvalidImageError, validate_image_bytes
+from app.services.cv_service import (
+    InvalidImageError,
+    read_upload_limited,
+    validate_image_bytes,
+)
 from app.services.lensy_knowledge import (
     build_lensy_system_prompt,
     get_strict_identity_reply,
@@ -254,8 +259,17 @@ async def upload_document(
     db: AsyncSession = Depends(get_db),
 ) -> DocumentOut:
     """Upload PDF/DOCX/Image (<=10 MB, <=25 PDF pages, max 10 active docs) for private Plus RAG."""
-    raw_bytes = await file.read()
+    settings = get_settings()
+    raw_bytes: bytes | None = None
     try:
+        try:
+            raw_bytes = await read_upload_limited(file, settings.MAX_DOCUMENT_BYTES)
+        except InvalidImageError:
+            raise APIError(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=get_localized_message("file_too_large", current_user.output_language),
+                code="FILE_TOO_LARGE",
+            )
         doc = await ingest_user_document(
             db=db,
             user_id=current_user.id,
@@ -270,6 +284,7 @@ async def upload_document(
         )
     finally:
         del raw_bytes
+        gc.collect()
 
     return DocumentOut.model_validate(doc)
 
@@ -405,18 +420,18 @@ async def lensy_chat(
     attachment_meta = None
 
     if image is not None:
-        raw_img = await image.read()
-        if raw_img:
-            try:
+        try:
+            raw_img = await read_upload_limited(image, settings.MAX_FRAME_BYTES)
+            if raw_img:
                 image_mime = validate_image_bytes(raw_img, settings.MAX_FRAME_BYTES)
-            except InvalidImageError:
-                raise APIError(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=get_localized_message("invalid_image", target_lang),
-                    code="INVALID_IMAGE",
-                )
-            image_bytes = raw_img
-            attachment_meta = {"image_attached": True, "mime": image_mime}
+                image_bytes = raw_img
+                attachment_meta = {"image_attached": True, "mime": image_mime}
+        except InvalidImageError:
+            raise APIError(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=get_localized_message("invalid_image", target_lang),
+                code="INVALID_IMAGE",
+            )
 
     session = await _get_or_create_session(db, current_user, session_id, message[:80])
     expires_at = _plus_expiry()
@@ -443,6 +458,7 @@ async def lensy_chat(
         )
     finally:
         image_bytes = None  # Dereference ephemeral RAM image immediately
+        gc.collect()
 
     assistant_msg = ChatMessage(
         session_id=session.id,

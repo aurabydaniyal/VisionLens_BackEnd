@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import logging
 import math
@@ -34,6 +35,7 @@ from app.services.cv_service import (
     InvalidImageError,
     crop_around_tap,
     enhance_frame_for_ocr,
+    read_upload_limited,
     validate_image_bytes,
     yolo_detector,
 )
@@ -126,153 +128,160 @@ async def process_frame(
     target_lang = normalize_lang(current_user.output_language)
     direction = get_direction(target_lang)
 
-    # Read raw bytes strictly into volatile RAM (never written to disk)
-    raw_bytes = await file.read()
+    # Stream-read raw bytes strictly into volatile RAM with hard 4 MB guard (never written to disk)
+    raw_bytes: bytes | None = None
+    enhanced_bytes: bytes | None = None
     try:
-        validate_image_bytes(raw_bytes, settings.MAX_FRAME_BYTES)
-    except InvalidImageError:
-        raise APIError(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=get_localized_message("invalid_image", target_lang),
-            code="INVALID_IMAGE",
+        try:
+            raw_bytes = await read_upload_limited(file, settings.MAX_FRAME_BYTES)
+            validate_image_bytes(raw_bytes, settings.MAX_FRAME_BYTES)
+        except InvalidImageError:
+            raise APIError(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=get_localized_message("invalid_image", target_lang),
+                code="INVALID_IMAGE",
+            )
+
+        # Enforce & bill 10-second active Lite quota bucket (Plus is unmetered)
+        quota = await enforce_lite_quota(current_user)
+
+        frame_hash = sha256_bytes(raw_bytes + f":{target_lang}".encode("utf-8"))
+        cached = await redis_manager.get_vision_cache(str(current_user.id), frame_hash)
+        if cached:
+            raw_bytes = None
+            all_items = cached.get("items") or []
+            sliced, pagination = _paginate_items(all_items, page, page_size)
+            return FrameProcessResponse(
+                cache_hit=True,
+                output_language=target_lang,  # type: ignore[arg-type]
+                direction=direction,
+                is_long_text=bool(cached.get("is_long_text", False)),
+                full_source_text=str(cached.get("full_source_text", "")),
+                full_translated_text=str(cached.get("full_translated_text", "")),
+                notice=cached.get("notice"),
+                pagination=pagination,
+                items=[VisionTextItem(**it) for it in sliced],
+                actions_available=cached.get("actions_available") or [],
+                quota=quota,
+            )
+
+        # Adaptive OpenCV RAM preprocessing (resized to max 960px, JPEG quality 75)
+        enhanced_bytes, img_w, img_h = await asyncio.to_thread(enhance_frame_for_ocr, raw_bytes)
+        raw_bytes = None  # Immediately release original raw bytes
+
+        blocks = await extract_text_blocks(
+            enhanced_bytes,
+            img_w,
+            img_h,
+            allow_gemini_fallback=(current_user.plan_tier == "plus"),
+        )
+        enhanced_bytes = None  # Immediately release enhanced JPEG bytes
+
+        if not blocks:
+            notice = get_localized_message("text_unclear", target_lang)
+            empty_payload = {
+                "is_long_text": False,
+                "full_source_text": "",
+                "full_translated_text": "",
+                "notice": notice,
+                "items": [],
+                "actions_available": [],
+            }
+            await redis_manager.set_vision_cache(str(current_user.id), frame_hash, empty_payload)
+            return FrameProcessResponse(
+                cache_hit=False,
+                output_language=target_lang,  # type: ignore[arg-type]
+                direction=direction,
+                is_long_text=False,
+                full_source_text="",
+                full_translated_text="",
+                notice=notice,
+                pagination=PaginationMeta(page=1, page_size=max(1, min(page_size, 10)), total_items=0, total_pages=1),
+                items=[],
+                actions_available=[],
+                quota=quota,
+            )
+
+        processed_items: list[dict[str, Any]] = []
+        any_translation_unavailable = False
+
+        for idx, block in enumerate(blocks, start=1):
+            lang_res = await detect_language(block.text)
+            if lang_res.lang == "unknown":
+                translated_str = block.text
+            else:
+                translated_str, unavailable = await translate_text(
+                    block.text, target_lang=target_lang, source_lang=lang_res.lang
+                )
+                if unavailable:
+                    any_translation_unavailable = True
+
+            processed_items.append(
+                {
+                    "id": f"blk_{idx}",
+                    "bbox": block.bbox,
+                    "source_text": block.text,
+                    "detected_lang": lang_res.lang,
+                    "detected_lang_name": lang_res.lang_name,
+                    "confidence": round(lang_res.confidence, 3),
+                    "alternatives": [
+                        LanguageAlternative(lang=str(a["lang"]), score=float(a["score"])).model_dump()
+                        for a in lang_res.alternatives
+                    ],
+                    "translated_text": translated_str,
+                    "direction": direction,
+                }
+            )
+
+        full_source = "\n".join(it["source_text"] for it in processed_items)
+        full_translated = "\n".join(it["translated_text"] for it in processed_items)
+        is_long_text = len(full_source) > 220 or len(processed_items) > 3
+        actions_available = ["translate_full", "summarize", "more_info"]
+        notice = (
+            get_localized_message("translation_unavailable", target_lang)
+            if any_translation_unavailable
+            else None
         )
 
-    # Enforce & bill 10-second active Lite quota bucket (Plus is unmetered)
-    quota = await enforce_lite_quota(current_user)
-
-    frame_hash = sha256_bytes(raw_bytes + f":{target_lang}".encode("utf-8"))
-    cached = await redis_manager.get_vision_cache(str(current_user.id), frame_hash)
-    if cached:
-        all_items = cached.get("items") or []
-        sliced, pagination = _paginate_items(all_items, page, page_size)
-        return FrameProcessResponse(
-            cache_hit=True,
-            output_language=target_lang,  # type: ignore[arg-type]
-            direction=direction,
-            is_long_text=bool(cached.get("is_long_text", False)),
-            full_source_text=str(cached.get("full_source_text", "")),
-            full_translated_text=str(cached.get("full_translated_text", "")),
-            notice=cached.get("notice"),
-            pagination=pagination,
-            items=[VisionTextItem(**it) for it in sliced],
-            actions_available=cached.get("actions_available") or [],
-            quota=quota,
-        )
-
-    # Adaptive OpenCV RAM preprocessing
-    enhanced_bytes, img_w, img_h = await asyncio.to_thread(enhance_frame_for_ocr, raw_bytes)
-    del raw_bytes  # Immediately dereference original raw bytes
-
-    blocks = await extract_text_blocks(
-        enhanced_bytes,
-        img_w,
-        img_h,
-        allow_gemini_fallback=(current_user.plan_tier == "plus"),
-    )
-    del enhanced_bytes  # Dereference enhanced frame immediately after OCR
-
-    if not blocks:
-        notice = get_localized_message("text_unclear", target_lang)
-        empty_payload = {
-            "is_long_text": False,
-            "full_source_text": "",
-            "full_translated_text": "",
+        cache_payload = {
+            "is_long_text": is_long_text,
+            "full_source_text": full_source,
+            "full_translated_text": full_translated,
             "notice": notice,
-            "items": [],
-            "actions_available": [],
+            "items": processed_items,
+            "actions_available": actions_available,
         }
-        await redis_manager.set_vision_cache(str(current_user.id), frame_hash, empty_payload)
+        await redis_manager.set_vision_cache(str(current_user.id), frame_hash, cache_payload)
+
+        if save_to_history and full_source:
+            primary_lang = processed_items[0]["detected_lang"]
+            await _maybe_save_history(
+                db=db,
+                user=current_user,
+                item_type="ocr_translation",
+                source_text=full_source,
+                translated_text=full_translated,
+                detected_lang=primary_lang,
+                metadata_json={"item_count": len(processed_items)},
+            )
+
+        sliced, pagination = _paginate_items(processed_items, page, page_size)
         return FrameProcessResponse(
             cache_hit=False,
             output_language=target_lang,  # type: ignore[arg-type]
             direction=direction,
-            is_long_text=False,
-            full_source_text="",
-            full_translated_text="",
+            is_long_text=is_long_text,
+            full_source_text=full_source,
+            full_translated_text=full_translated,
             notice=notice,
-            pagination=PaginationMeta(page=1, page_size=max(1, min(page_size, 10)), total_items=0, total_pages=1),
-            items=[],
-            actions_available=[],
+            pagination=pagination,
+            items=[VisionTextItem(**it) for it in sliced],
+            actions_available=actions_available,
             quota=quota,
         )
-
-    processed_items: list[dict[str, Any]] = []
-    any_translation_unavailable = False
-
-    for idx, block in enumerate(blocks, start=1):
-        lang_res = await detect_language(block.text)
-        if lang_res.lang == "unknown":
-            translated_str = block.text
-        else:
-            translated_str, unavailable = await translate_text(
-                block.text, target_lang=target_lang, source_lang=lang_res.lang
-            )
-            if unavailable:
-                any_translation_unavailable = True
-
-        processed_items.append(
-            {
-                "id": f"blk_{idx}",
-                "bbox": block.bbox,
-                "source_text": block.text,
-                "detected_lang": lang_res.lang,
-                "detected_lang_name": lang_res.lang_name,
-                "confidence": round(lang_res.confidence, 3),
-                "alternatives": [
-                    LanguageAlternative(lang=str(a["lang"]), score=float(a["score"])).model_dump()
-                    for a in lang_res.alternatives
-                ],
-                "translated_text": translated_str,
-                "direction": direction,
-            }
-        )
-
-    full_source = "\n".join(it["source_text"] for it in processed_items)
-    full_translated = "\n".join(it["translated_text"] for it in processed_items)
-    is_long_text = len(full_source) > 220 or len(processed_items) > 3
-    actions_available = ["translate_full", "summarize", "more_info"]
-    notice = (
-        get_localized_message("translation_unavailable", target_lang)
-        if any_translation_unavailable
-        else None
-    )
-
-    cache_payload = {
-        "is_long_text": is_long_text,
-        "full_source_text": full_source,
-        "full_translated_text": full_translated,
-        "notice": notice,
-        "items": processed_items,
-        "actions_available": actions_available,
-    }
-    await redis_manager.set_vision_cache(str(current_user.id), frame_hash, cache_payload)
-
-    if save_to_history and full_source:
-        primary_lang = processed_items[0]["detected_lang"]
-        await _maybe_save_history(
-            db=db,
-            user=current_user,
-            item_type="ocr_translation",
-            source_text=full_source,
-            translated_text=full_translated,
-            detected_lang=primary_lang,
-            metadata_json={"item_count": len(processed_items)},
-        )
-
-    sliced, pagination = _paginate_items(processed_items, page, page_size)
-    return FrameProcessResponse(
-        cache_hit=False,
-        output_language=target_lang,  # type: ignore[arg-type]
-        direction=direction,
-        is_long_text=is_long_text,
-        full_source_text=full_source,
-        full_translated_text=full_translated,
-        notice=notice,
-        pagination=pagination,
-        items=[VisionTextItem(**it) for it in sliced],
-        actions_available=actions_available,
-        quota=quota,
-    )
+    finally:
+        del raw_bytes, enhanced_bytes
+        gc.collect()
 
 
 async def _gemini_tap_fallback(
@@ -318,91 +327,97 @@ async def _gemini_tap_fallback(
 
 
 @router.post("/tap-identify", response_model=TapIdentifyResponse)
+@router.post("/identify", response_model=TapIdentifyResponse, include_in_schema=True)
 async def tap_identify(
     file: UploadFile = File(...),
-    tap_x: float = Form(..., ge=0.0, le=1.0),
-    tap_y: float = Form(..., ge=0.0, le=1.0),
+    tap_x: float = Form(default=0.5, ge=0.0, le=1.0),
+    tap_y: float = Form(default=0.5, ge=0.0, le=1.0),
     current_user: User = Depends(get_current_user),
 ) -> TapIdentifyResponse:
-    """Tap-to-Identify using locked yolov8n.onnx (~35ms) + Plus-only silent Gemini Vision fallback."""
+    """Tap-to-Identify using lazy-loaded yolov8n.onnx (~35ms) + Plus-only silent Gemini Vision fallback."""
     settings = get_settings()
     target_lang = normalize_lang(current_user.output_language)
     direction = get_direction(target_lang)
 
-    raw_bytes = await file.read()
+    raw_bytes: bytes | None = None
     try:
-        validate_image_bytes(raw_bytes, settings.MAX_FRAME_BYTES)
-    except InvalidImageError:
-        raise APIError(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=get_localized_message("invalid_image", target_lang),
-            code="INVALID_IMAGE",
-        )
+        try:
+            raw_bytes = await read_upload_limited(file, settings.MAX_FRAME_BYTES)
+            validate_image_bytes(raw_bytes, settings.MAX_FRAME_BYTES)
+        except InvalidImageError:
+            raise APIError(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=get_localized_message("invalid_image", target_lang),
+                code="INVALID_IMAGE",
+            )
 
-    quota = await enforce_lite_quota(current_user)
+        quota = await enforce_lite_quota(current_user)
 
-    detection = await asyncio.to_thread(yolo_detector.detect_at_tap, raw_bytes, tap_x, tap_y)
-    if detection is not None:
-        del raw_bytes
-        label, categories = await localize_object_label_and_categories(
-            detection.raw_class, detection.categories, target_lang
-        )
-        return TapIdentifyResponse(
-            status="identified",
-            source_engine="yolo_onnx",
-            label=label,
-            raw_class=detection.raw_class,
-            categories=categories,
-            confidence=detection.confidence,
-            bbox=detection.bbox,
-            direction=direction,
-            more_info_available=(current_user.plan_tier == "plus"),
-            upgrade_required=False,
-            quota=quota,
-        )
-
-    # YOLOv8n missed or below 0.45 confidence
-    if current_user.plan_tier == "plus":
-        gemini_hit = await _gemini_tap_fallback(raw_bytes, tap_x, tap_y, target_lang)
-        del raw_bytes
-        if gemini_hit:
-            box_w, box_h = 0.28, 0.28
-            bx = round(max(0.0, min(1.0 - box_w, tap_x - box_w / 2)), 4)
-            by = round(max(0.0, min(1.0 - box_h, tap_y - box_h / 2)), 4)
+        detection = await asyncio.to_thread(yolo_detector.detect_at_tap, raw_bytes, tap_x, tap_y)
+        if detection is not None:
+            raw_bytes = None
+            label, categories = await localize_object_label_and_categories(
+                detection.raw_class, detection.categories, target_lang
+            )
             return TapIdentifyResponse(
                 status="identified",
-                source_engine="gemini_vision",
-                label=gemini_hit["label"],
-                raw_class=gemini_hit["raw_class"],
-                categories=gemini_hit["categories"],
-                confidence=gemini_hit["confidence"],
-                bbox=[bx, by, box_w, box_h],
+                source_engine="yolo_onnx",
+                label=label,
+                raw_class=detection.raw_class,
+                categories=categories,
+                confidence=detection.confidence,
+                bbox=detection.bbox,
                 direction=direction,
-                more_info_available=True,
+                more_info_available=(current_user.plan_tier == "plus"),
                 upgrade_required=False,
                 quota=quota,
             )
 
+        # YOLOv8n missed or below 0.45 confidence
+        if current_user.plan_tier == "plus":
+            gemini_hit = await _gemini_tap_fallback(raw_bytes, tap_x, tap_y, target_lang)
+            raw_bytes = None
+            if gemini_hit:
+                box_w, box_h = 0.28, 0.28
+                bx = round(max(0.0, min(1.0 - box_w, tap_x - box_w / 2)), 4)
+                by = round(max(0.0, min(1.0 - box_h, tap_y - box_h / 2)), 4)
+                return TapIdentifyResponse(
+                    status="identified",
+                    source_engine="gemini_vision",
+                    label=gemini_hit["label"],
+                    raw_class=gemini_hit["raw_class"],
+                    categories=gemini_hit["categories"],
+                    confidence=gemini_hit["confidence"],
+                    bbox=[bx, by, box_w, box_h],
+                    direction=direction,
+                    more_info_available=True,
+                    upgrade_required=False,
+                    quota=quota,
+                )
+
+            return TapIdentifyResponse(
+                status="uncertain",
+                source_engine="gemini_vision",
+                message=get_localized_message("object_uncertain_plus", target_lang),
+                direction=direction,
+                more_info_available=False,
+                upgrade_required=False,
+                quota=quota,
+            )
+
+        raw_bytes = None
         return TapIdentifyResponse(
             status="uncertain",
-            source_engine="gemini_vision",
-            message=get_localized_message("object_uncertain_plus", target_lang),
+            source_engine="yolo_onnx",
+            message=get_localized_message("object_uncertain_lite", target_lang),
             direction=direction,
             more_info_available=False,
-            upgrade_required=False,
+            upgrade_required=True,
             quota=quota,
         )
-
-    del raw_bytes
-    return TapIdentifyResponse(
-        status="uncertain",
-        source_engine="yolo_onnx",
-        message=get_localized_message("object_uncertain_lite", target_lang),
-        direction=direction,
-        more_info_available=False,
-        upgrade_required=True,
-        quota=quota,
-    )
+    finally:
+        del raw_bytes
+        gc.collect()
 
 
 @router.post("/text-action", response_model=TextActionResponse)

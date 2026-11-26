@@ -6,9 +6,8 @@ import asyncio
 import logging
 from typing import Optional
 
-import httpx
-
 from app.core.config import get_settings
+from app.core.http_client import get_http_client
 from app.core.redis_client import redis_manager
 from app.core.security import sha256_bytes
 from app.services.llm_service import llm_service
@@ -80,15 +79,19 @@ async def _translate_mymemory(text: str, source_lang: str, target_lang: str) -> 
         params["de"] = settings.MYMEMORY_EMAIL
 
     try:
-        async with httpx.AsyncClient(timeout=3.5) as client:
-            resp = await client.get("https://api.mymemory.translated.net/get", params=params)
-            if resp.status_code != 200:
-                return None
-            data = resp.json()
-            translated = (data.get("responseData", {}).get("translatedText") or "").strip()
-            status = int(data.get("responseStatus", 200))
-            if status == 200 and translated and "MYMEMORY WARNING" not in translated.upper():
-                return translated
+        client = get_http_client()
+        resp = await client.get(
+            "https://api.mymemory.translated.net/get",
+            params=params,
+            timeout=3.5,
+        )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        translated = (data.get("responseData", {}).get("translatedText") or "").strip()
+        status = int(data.get("responseStatus", 200))
+        if status == 200 and translated and "MYMEMORY WARNING" not in translated.upper():
+            return translated
     except Exception as exc:
         logger.debug("MyMemory translation failed: %s", type(exc).__name__)
     return None

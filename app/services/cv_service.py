@@ -70,6 +70,20 @@ def detect_image_mime(data: bytes) -> Optional[str]:
     return None
 
 
+async def read_upload_limited(upload_file, max_bytes: int, chunk_size: int = 262_144) -> bytes:  # type: ignore[no-untyped-def]
+    """Stream-read an UploadFile in 256 KB chunks, aborting BEFORE full buffering if > max_bytes."""
+    buf = bytearray()
+    while True:
+        chunk = await upload_file.read(chunk_size)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            buf.clear()
+            raise InvalidImageError(f"Upload exceeds maximum allowed size of {max_bytes} bytes.")
+    return bytes(buf)
+
+
 def validate_image_bytes(data: bytes, max_bytes: int) -> str:
     """Strictly validate image size, magic bytes, and decompression dimensions in RAM."""
     if not data or len(data) > max_bytes:
@@ -94,9 +108,9 @@ def validate_image_bytes(data: bytes, max_bytes: int) -> str:
 
 
 def enhance_frame_for_ocr(image_bytes: bytes) -> tuple[bytes, int, int]:
-    """Adaptive OpenCV RAM preprocessing (CLAHE contrast + sharpening + max 1280px resize).
+    """Adaptive OpenCV RAM preprocessing (max_width=960px, CLAHE contrast, JPEG quality=75).
 
-    Strictly volatile memory: never writes any frame to disk.
+    Strictly volatile memory: explicitly frees all intermediate NumPy arrays before returning.
     Returns `(jpeg_bytes, width, height)`.
     """
     try:
@@ -105,31 +119,48 @@ def enhance_frame_for_ocr(image_bytes: bytes) -> tuple[bytes, int, int]:
 
         arr = np.frombuffer(image_bytes, dtype=np.uint8)
         img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        del arr
         if img is None:
             raise InvalidImageError("OpenCV failed to decode image bytes.")
 
         h, w = img.shape[:2]
-        max_dim = 1280
-        if max(h, w) > max_dim:
-            scale = max_dim / float(max(h, w))
-            img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+        max_width = 960
+        if w > max_width or h > max_width:
+            scale = max_width / float(max(w, h))
+            resized = cv2.resize(
+                img,
+                (max(1, int(w * scale)), max(1, int(h * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+            del img
+            img = resized
             h, w = img.shape[:2]
 
         # Adaptive lighting & local contrast enhancement on LAB luminance channel
         lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
+        del img
         l_ch, a_ch, b_ch = cv2.split(lab)
+        del lab
         clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
         l_enh = clahe.apply(l_ch)
-        enhanced = cv2.cvtColor(cv2.merge((l_enh, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+        del l_ch
+        merged = cv2.merge((l_enh, a_ch, b_ch))
+        del l_enh, a_ch, b_ch
+        enhanced = cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
+        del merged
 
         # Mild unsharp mask to crisp text edges without introducing noise
         blur = cv2.GaussianBlur(enhanced, (0, 0), sigmaX=1.0)
         sharpened = cv2.addWeighted(enhanced, 1.35, blur, -0.35, 0)
+        del enhanced, blur
 
-        ok, enc = cv2.imencode(".jpg", sharpened, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+        ok, enc = cv2.imencode(".jpg", sharpened, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+        del sharpened
         if not ok:
             return image_bytes, w, h
-        return enc.tobytes(), w, h
+        out_bytes = enc.tobytes()
+        del enc
+        return out_bytes, w, h
     except InvalidImageError:
         raise
     except Exception:
@@ -139,11 +170,11 @@ def enhance_frame_for_ocr(image_bytes: bytes) -> tuple[bytes, int, int]:
         with Image.open(io.BytesIO(image_bytes)) as pil_img:
             rgb = pil_img.convert("RGB")
             w, h = rgb.size
-            if max(w, h) > 1280:
-                rgb.thumbnail((1280, 1280))
+            if max(w, h) > 960:
+                rgb.thumbnail((960, 960))
                 w, h = rgb.size
             out = io.BytesIO()
-            rgb.save(out, format="JPEG", quality=88)
+            rgb.save(out, format="JPEG", quality=75)
             return out.getvalue(), w, h
 
 
@@ -220,8 +251,10 @@ class YOLOv8nONNXDetector:
             import onnxruntime as ort
 
             sess_opts = ort.SessionOptions()
-            sess_opts.intra_op_num_threads = 2
+            sess_opts.intra_op_num_threads = 1
             sess_opts.inter_op_num_threads = 1
+            sess_opts.enable_mem_pattern = False
+            sess_opts.enable_cpu_mem_arena = False
             self._session = ort.InferenceSession(
                 str(model_path),
                 sess_options=sess_opts,
@@ -292,9 +325,12 @@ class YOLOv8nONNXDetector:
 
                 arr = np.asarray(canvas, dtype=np.float32) / 255.0
                 tensor = np.transpose(arr, (2, 0, 1))[None, ...]  # [1, 3, 640, 640]
+                del arr
 
             outputs = self._session.run(None, {self._input_name: tensor})
+            del tensor
             preds = outputs[0]  # Expected [1, 84, 8400]
+            del outputs
             if preds.ndim == 3:
                 preds = preds[0]
             if preds.shape[0] == 84:
@@ -320,6 +356,8 @@ class YOLOv8nONNXDetector:
                 if nx2 <= nx1 or ny2 <= ny1:
                     continue
                 raw_candidates.append(((nx1, ny1, nx2, ny2), float(conf), int(cls_id)))
+
+            del preds, scores_matrix, class_ids, confidences, mask
 
             kept = self._nms(raw_candidates)
             results: list[YOLODetection] = []

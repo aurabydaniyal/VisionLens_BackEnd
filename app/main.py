@@ -16,6 +16,7 @@ from app.api.deps import APIError
 from app.api.v1 import auth, lensy, user, vision
 from app.core.config import get_settings
 from app.core.database import dispose_engine, init_db, seed_system_rules_document
+from app.core.http_client import close_http_client, init_http_client
 from app.core.redis_client import redis_manager
 from app.services.retention_worker import retention_worker_loop
 
@@ -26,17 +27,36 @@ logging.basicConfig(
 logger = logging.getLogger("visionlens")
 
 
+async def _bootstrap_db_with_retry(max_attempts: int = 3) -> None:
+    """Resilient cold-start DB + rules.md Row #1 bootstrap with exponential backoff."""
+    for attempt in range(1, max_attempts + 1):
+        try:
+            await init_db()
+            await seed_system_rules_document()
+            return
+        except Exception as exc:
+            logger.warning(
+                "Cold-start DB bootstrap attempt %d/%d failed (%s).",
+                attempt,
+                max_attempts,
+                type(exc).__name__,
+            )
+            if attempt < max_attempts:
+                await asyncio.sleep(min(2 * attempt, 6))
+    logger.error("DB bootstrap deferred after %d attempts; server staying alive for /health.", max_attempts)
+
+
 @asynccontextmanager
-async def lifespan(_app: FastAPI):
-    """Startup: init DB + pgvector, seed backend/rules.md Row #1, connect Redis, start retention worker."""
+async def lifespan(app: FastAPI):
+    """Startup: shared HTTP client, resilient DB + rules.md Row #1 seed, Redis, retention worker."""
     stop_event = asyncio.Event()
     worker_task: asyncio.Task[None] | None = None
 
-    await init_db()
-    await seed_system_rules_document()
+    app.state.http_client = init_http_client()
+    await _bootstrap_db_with_retry(max_attempts=3)
     await redis_manager.connect()
     worker_task = asyncio.create_task(retention_worker_loop(stop_event))
-    logger.info("VisionLens V1 backend startup complete.")
+    logger.info("VisionLens V1 backend startup complete (zero eager ML models loaded).")
 
     try:
         yield
@@ -49,6 +69,7 @@ async def lifespan(_app: FastAPI):
             except asyncio.CancelledError:
                 pass
         await redis_manager.close()
+        await close_http_client()
         await dispose_engine()
         logger.info("VisionLens V1 backend shutdown complete.")
 

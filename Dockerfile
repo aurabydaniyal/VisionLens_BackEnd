@@ -3,11 +3,15 @@ FROM python:3.11-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
+    MALLOC_ARENA_MAX=2 \
+    OMP_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
     HF_HOME=/tmp/hf \
     YOLO_CONFIG_DIR=/tmp/ultralytics \
     TMPDIR=/tmp \
     MPLCONFIGDIR=/tmp/mpl \
-    YOLO_MODEL_PATH=/app/models/yolov8n.onnx
+    YOLO_MODEL_PATH=/app/models/yolov8n.onnx \
+    PORT=10000
 
 WORKDIR /app
 
@@ -19,9 +23,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Python dependencies
+# Install lightweight CPU-only Python dependencies and strip any transitive GUI opencv-python bloat
 COPY requirements.txt /app/requirements.txt
-RUN pip install --upgrade pip && pip install -r /app/requirements.txt
+RUN pip install --upgrade pip && \
+    pip install --no-cache-dir -r /app/requirements.txt && \
+    (pip uninstall -y opencv-python 2>/dev/null || true) && \
+    pip install --no-cache-dir --force-reinstall --no-deps opencv-python-headless
 
 # Pre-download locked YOLOv8n ONNX model artifact with resilient fallback
 RUN mkdir -p /app/models && \
@@ -30,20 +37,20 @@ RUN mkdir -p /app/models && \
       "https://huggingface.co/Kalray/yolov8/resolve/main/yolov8n.onnx" \
     || rm -f /app/models/yolov8n.onnx)
 
-# Copy backend source and knowledge base
+# Copy backend source and public knowledge base (seeded into pgvector Row #1)
 COPY rules.md /app/rules.md
 COPY app /app/app
 
-# Create non-root user (UID 1000) and assign ownership
+# Create non-root user (UID 1000) and assign writable /tmp caches
 RUN useradd -m -u 1000 -s /bin/bash appuser && \
     mkdir -p /tmp/hf /tmp/ultralytics /tmp/mpl && \
     chown -R 1000:1000 /app /tmp/hf /tmp/ultralytics /tmp/mpl
 
 USER 1000
 
-EXPOSE 7860
+EXPOSE 10000
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:7860/health || exit 1
+HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
+    CMD sh -c 'curl -fsS http://127.0.0.1:${PORT:-10000}/health || exit 1'
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "7860"]
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-10000} --workers 1 --limit-concurrency 20 --timeout-keep-alive 15"]

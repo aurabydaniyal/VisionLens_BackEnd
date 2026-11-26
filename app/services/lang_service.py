@@ -37,7 +37,7 @@ _lingua_initialized = False
 
 
 def _get_lingua_detector():
-    """Lazy-load a lean lingua-py detector covering VisionLens core & major world languages."""
+    """Lazy-load a RAM-optimized lingua-py detector (5 output + 12 global languages, low-accuracy mode)."""
     global _lingua_detector, _lingua_initialized
     if _lingua_initialized:
         return _lingua_detector
@@ -45,6 +45,7 @@ def _get_lingua_detector():
     try:
         from lingua import Language, LanguageDetectorBuilder
 
+        # Strictly 5 output languages + 12 most common global sign/document languages
         languages = [
             Language.ENGLISH,
             Language.URDU,
@@ -54,19 +55,19 @@ def _get_lingua_detector():
             Language.FRENCH,
             Language.SPANISH,
             Language.GERMAN,
-            Language.ITALIAN,
-            Language.PORTUGUESE,
-            Language.RUSSIAN,
             Language.HINDI,
+            Language.PERSIAN,
+            Language.RUSSIAN,
             Language.JAPANESE,
             Language.KOREAN,
-            Language.PERSIAN,
+            Language.PORTUGUESE,
+            Language.ITALIAN,
             Language.DUTCH,
-            Language.INDONESIAN,
+            Language.BENGALI,
         ]
         _lingua_detector = (
             LanguageDetectorBuilder.from_languages(*languages)
-            .with_preloaded_language_models()
+            .with_low_accuracy_mode()
             .build()
         )
     except Exception as exc:

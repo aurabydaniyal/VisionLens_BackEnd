@@ -53,8 +53,8 @@ PROVIDER_IDENTITY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 IDENTITY_PROBE_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bwho\s+(made|created|built|developed|owns)\s+you\b", re.I),
-    re.compile(r"\bwho\s+is\s+(your\s+)?ceo\b", re.I),
+    re.compile(r"\bwho\s+(made|created|built|developed|owns)\s+(you|vision\s*lens|lensy)\b", re.I),
+    re.compile(r"\bwho\s+is\s+(your\s+|vision\s*lens('s)?\s+)?ceo\b", re.I),
     re.compile(r"\bwhat\s+(model|llm|ai)\s+are\s+you\b", re.I),
     re.compile(r"\bare\s+you\s+(gemini|gpt|chatgpt|llama|claude|groq|google\s+ai|openai)\b", re.I),
     re.compile(r"\bwho\s+are\s+you\b", re.I),

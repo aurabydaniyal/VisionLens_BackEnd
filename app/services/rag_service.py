@@ -13,11 +13,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 from uuid import UUID
 
-import httpx
 from sqlalchemy import Float, bindparam, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.http_client import get_http_client
 from app.core.security import sha256_bytes
 from app.models.tables import Document, DocumentChunk
 from app.services.cv_service import detect_image_mime, enhance_frame_for_ocr
@@ -152,30 +152,31 @@ async def _embed_via_huggingface(texts: list[str]) -> Optional[list[list[float]]
 
     url = "https://router.huggingface.co/hf-inference/models/BAAI/bge-base-en-v1.5/pipeline/feature-extraction"
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.post(
-                url,
-                headers={"Authorization": f"Bearer {token}"},
-                json={"inputs": texts, "options": {"wait_for_model": True}},
-            )
-            if resp.status_code != 200:
+        client = get_http_client()
+        resp = await client.post(
+            url,
+            headers={"Authorization": f"Bearer {token}"},
+            json={"inputs": texts, "options": {"wait_for_model": True}},
+            timeout=15.0,
+        )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        if not isinstance(data, list) or len(data) != len(texts):
+            return None
+        vectors: list[list[float]] = []
+        for item in data:
+            if isinstance(item, list) and item and isinstance(item[0], list):
+                # Mean-pool token embeddings if returned as 2D
+                length = len(item)
+                dim = len(item[0])
+                pooled = [sum(tok[j] for tok in item) / length for j in range(dim)]
+                vectors.append(_normalize_vector_dim(pooled, EMBEDDING_DIM))
+            elif isinstance(item, list):
+                vectors.append(_normalize_vector_dim([float(x) for x in item], EMBEDDING_DIM))
+            else:
                 return None
-            data = resp.json()
-            if not isinstance(data, list) or len(data) != len(texts):
-                return None
-            vectors: list[list[float]] = []
-            for item in data:
-                if isinstance(item, list) and item and isinstance(item[0], list):
-                    # Mean-pool token embeddings if returned as 2D
-                    length = len(item)
-                    dim = len(item[0])
-                    pooled = [sum(tok[j] for tok in item) / length for j in range(dim)]
-                    vectors.append(_normalize_vector_dim(pooled, EMBEDDING_DIM))
-                elif isinstance(item, list):
-                    vectors.append(_normalize_vector_dim([float(x) for x in item], EMBEDDING_DIM))
-                else:
-                    return None
-            return vectors
+        return vectors
     except Exception as exc:
         logger.warning("Hugging Face embedding fallback failed: %s", type(exc).__name__)
         return None

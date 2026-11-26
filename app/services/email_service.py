@@ -8,9 +8,8 @@ import smtplib
 from email.message import EmailMessage
 from typing import Optional
 
-import httpx
-
 from app.core.config import get_settings
+from app.core.http_client import get_http_client
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +24,7 @@ def _build_otp_html(otp: str, expires_seconds: int) -> str:
       <h2 style="margin:0 0 8px;color:#ffffff;">VisionLens V1</h2>
       <p style="color:#a1a1aa;margin:0 0 24px;font-size:14px;">See the World. Understand Everything.</p>
       <p style="font-size:15px;margin:0 0 16px;">Use this one-time verification code to sign in:</p>
-      <div style="font-size:32px;font-weight:700;letter-spacing:8px;text-align:center;background:#18181b;border:1px solid #27272a;padding:18px;border-radius:12px;color:#38bdf8;">
+      <div style="font-size:32px;font-weight:700;letter-spacing:8px;text-align:center;background:#18181b;border:1px solid #27272a;padding:18px;border-radius:12px;color:#10b981;">
         {otp}
       </div>
       <p style="color:#a1a1aa;font-size:13px;margin:20px 0 0;">
@@ -36,6 +35,7 @@ def _build_otp_html(otp: str, expires_seconds: int) -> str:
 
 
 async def _send_via_brevo(recipient_email: str, otp: str, expires_seconds: int) -> bool:
+    """Primary OTP delivery strictly via Brevo HTTPS REST API (port 443 — Render Free-tier safe)."""
     settings = get_settings()
     api_key = (settings.BREVO_API_KEY or "").strip()
     sender = (settings.SENDER_EMAIL or "").strip()
@@ -54,22 +54,23 @@ async def _send_via_brevo(recipient_email: str, otp: str, expires_seconds: int) 
     }
 
     try:
-        async with httpx.AsyncClient(timeout=3.5) as client:
-            resp = await client.post(
-                "https://api.brevo.com/v3/smtp/email",
-                json=payload,
-                headers={
-                    "api-key": api_key,
-                    "accept": "application/json",
-                    "content-type": "application/json",
-                },
-            )
-            if 200 <= resp.status_code < 300:
-                return True
-            logger.warning("Brevo OTP send failed with HTTP %s.", resp.status_code)
-            return False
+        client = get_http_client()
+        resp = await client.post(
+            "https://api.brevo.com/v3/smtp/email",
+            json=payload,
+            headers={
+                "api-key": api_key,
+                "accept": "application/json",
+                "content-type": "application/json",
+            },
+            timeout=3.5,
+        )
+        if 200 <= resp.status_code < 300:
+            return True
+        logger.warning("Brevo HTTPS OTP send failed with HTTP %s.", resp.status_code)
+        return False
     except Exception as exc:
-        logger.warning("Brevo OTP send error: %s", type(exc).__name__)
+        logger.warning("Brevo HTTPS OTP send error: %s", type(exc).__name__)
         return False
 
 
@@ -90,7 +91,7 @@ def _send_via_gmail_sync(
     )
     msg.add_alternative(_build_otp_html(otp, expires_seconds), subtype="html")
 
-    with smtplib.SMTP("smtp.gmail.com", 587, timeout=5.0) as server:
+    with smtplib.SMTP("smtp.gmail.com", 587, timeout=3.0) as server:
         server.starttls()
         server.login(sender_email, gmail_app_password)
         server.send_message(msg)
@@ -98,6 +99,7 @@ def _send_via_gmail_sync(
 
 
 async def _send_via_gmail(recipient_email: str, otp: str, expires_seconds: int) -> bool:
+    """Optional SMTP fallback; safely warns and returns False when outbound port 587 is blocked (Render Free)."""
     settings = get_settings()
     gmail_password = (settings.GMAIL_APP_PASSWORD or "").strip()
     sender = (settings.SENDER_EMAIL or "").strip()
@@ -105,17 +107,26 @@ async def _send_via_gmail(recipient_email: str, otp: str, expires_seconds: int) 
         return False
 
     try:
-        return await asyncio.to_thread(
-            _send_via_gmail_sync,
-            sender,
-            gmail_password,
-            recipient_email,
-            otp,
-            expires_seconds,
-            settings.APP_NAME,
+        return await asyncio.wait_for(
+            asyncio.to_thread(
+                _send_via_gmail_sync,
+                sender,
+                gmail_password,
+                recipient_email,
+                otp,
+                expires_seconds,
+                settings.APP_NAME,
+            ),
+            timeout=3.5,
         )
+    except (OSError, TimeoutError, asyncio.TimeoutError, smtplib.SMTPException) as exc:
+        logger.warning(
+            "Optional Gmail SMTP port 587 unreachable or blocked (%s); Brevo HTTPS API is required on Render Free tier.",
+            type(exc).__name__,
+        )
+        return False
     except Exception as exc:
-        logger.warning("Gmail SMTP OTP fallback failed: %s", type(exc).__name__)
+        logger.warning("Gmail SMTP fallback failed: %s", type(exc).__name__)
         return False
 
 

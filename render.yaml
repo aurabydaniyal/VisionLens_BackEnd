@@ -1,0 +1,50 @@
+services:
+  - type: web
+    name: visionlens-v1-backend
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: APP_NAME
+        value: VisionLens V1
+      - key: APP_ENV
+        value: production
+      - key: DEV_OTP_BYPASS
+        value: "false"
+      - key: JWT_EXPIRE_DAYS
+        value: "5"
+      - key: OTP_EXPIRE_SECONDS
+        value: "40"
+      - key: VISION_CACHE_TTL_SECONDS
+        value: "90"
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: PLUS_SECRET_CODE
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: HF_TOKEN
+        sync: false
+      - key: BREVO_API_KEY
+        sync: false
+      - key: SENDER_EMAIL
+        sync: false
+      - key: OCR_SPACE_API_KEY
+        sync: false
+      - key: LARA_ACCESS_KEY_ID
+        sync: false
+      - key: LARA_ACCESS_KEY_SECRET
+        sync: false
+      - key: MYMEMORY_EMAIL
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false

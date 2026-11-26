@@ -5,10 +5,12 @@ services:
       dockerfile: Dockerfile
     container_name: visionlens-backend
     ports:
-      - "7860:7860"
+      - "${PORT:-10000}:${PORT:-10000}"
     env_file:
       - .env
     environment:
+      - PORT=${PORT:-10000}
+      - MALLOC_ARENA_MAX=2
       - HF_HOME=/tmp/hf
       - YOLO_CONFIG_DIR=/tmp/ultralytics
       - TMPDIR=/tmp
@@ -16,9 +18,10 @@ services:
       - YOLO_MODEL_PATH=/app/models/yolov8n.onnx
     restart: unless-stopped
     mem_limit: 512m
+    memswap_limit: 512m
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7860/health"]
+      test: ["CMD", "sh", "-c", "curl -fsS http://127.0.0.1:${PORT:-10000}/health || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 20s
+      start_period: 25s

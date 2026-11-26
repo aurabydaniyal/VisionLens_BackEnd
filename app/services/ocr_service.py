@@ -9,9 +9,8 @@ import re
 from dataclasses import dataclass
 from typing import Optional
 
-import httpx
-
 from app.core.config import get_settings
+from app.core.http_client import get_http_client
 from app.services.llm_service import llm_service
 
 logger = logging.getLogger(__name__)
@@ -54,63 +53,64 @@ async def _ocr_via_ocrspace(
         return None
 
     try:
-        async with httpx.AsyncClient(timeout=3.5) as client:
-            resp = await client.post(
-                "https://api.ocr.space/parse/image",
-                headers={"apikey": api_key},
-                data={
-                    "language": "auto",
-                    "isOverlayRequired": "true",
-                    "OCREngine": "2",
-                    "scale": "true",
-                },
-                files={"file": ("frame.jpg", jpeg_bytes, "image/jpeg")},
-            )
-            if resp.status_code != 200:
-                return None
-            payload = resp.json()
-            if payload.get("IsErroredOnProcessing"):
-                return None
+        client = get_http_client()
+        resp = await client.post(
+            "https://api.ocr.space/parse/image",
+            headers={"apikey": api_key},
+            data={
+                "language": "auto",
+                "isOverlayRequired": "true",
+                "OCREngine": "2",
+                "scale": "true",
+            },
+            files={"file": ("frame.jpg", jpeg_bytes, "image/jpeg")},
+            timeout=3.5,
+        )
+        if resp.status_code != 200:
+            return None
+        payload = resp.json()
+        if payload.get("IsErroredOnProcessing"):
+            return None
 
-            blocks: list[OCRBlock] = []
-            for parsed in payload.get("ParsedResults") or []:
-                overlay = parsed.get("TextOverlay") or {}
-                lines = overlay.get("Lines") or []
-                if lines:
-                    for line in lines:
-                        line_text = (line.get("LineText") or "").strip()
-                        if not line_text:
-                            continue
-                        words = line.get("Words") or []
-                        if words and img_w > 0 and img_h > 0:
-                            min_x = min(float(w.get("Left", 0)) for w in words)
-                            min_y = min(float(w.get("Top", 0)) for w in words)
-                            max_x = max(
-                                float(w.get("Left", 0)) + float(w.get("Width", 0)) for w in words
-                            )
-                            max_y = max(
-                                float(w.get("Top", 0)) + float(w.get("Height", 0)) for w in words
-                            )
-                            bbox = [
-                                round(max(0.0, min(1.0, min_x / img_w)), 4),
-                                round(max(0.0, min(1.0, min_y / img_h)), 4),
-                                round(max(0.02, min(1.0, (max_x - min_x) / img_w)), 4),
-                                round(max(0.02, min(1.0, (max_y - min_y) / img_h)), 4),
-                            ]
-                        else:
-                            bbox = [0.08, 0.12, 0.84, 0.12]
-                        blocks.append(OCRBlock(text=line_text, bbox=bbox, confidence=0.92))
-                else:
-                    raw_text = (parsed.get("ParsedText") or "").strip()
-                    if raw_text:
-                        for idx, line_str in enumerate(
-                            [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
-                        ):
-                            y_pos = min(0.85, 0.1 + idx * 0.12)
-                            blocks.append(
-                                OCRBlock(text=line_str, bbox=[0.08, round(y_pos, 4), 0.84, 0.1], confidence=0.88)
-                            )
-            return blocks
+        blocks: list[OCRBlock] = []
+        for parsed in payload.get("ParsedResults") or []:
+            overlay = parsed.get("TextOverlay") or {}
+            lines = overlay.get("Lines") or []
+            if lines:
+                for line in lines:
+                    line_text = (line.get("LineText") or "").strip()
+                    if not line_text:
+                        continue
+                    words = line.get("Words") or []
+                    if words and img_w > 0 and img_h > 0:
+                        min_x = min(float(w.get("Left", 0)) for w in words)
+                        min_y = min(float(w.get("Top", 0)) for w in words)
+                        max_x = max(
+                            float(w.get("Left", 0)) + float(w.get("Width", 0)) for w in words
+                        )
+                        max_y = max(
+                            float(w.get("Top", 0)) + float(w.get("Height", 0)) for w in words
+                        )
+                        bbox = [
+                            round(max(0.0, min(1.0, min_x / img_w)), 4),
+                            round(max(0.0, min(1.0, min_y / img_h)), 4),
+                            round(max(0.02, min(1.0, (max_x - min_x) / img_w)), 4),
+                            round(max(0.02, min(1.0, (max_y - min_y) / img_h)), 4),
+                        ]
+                    else:
+                        bbox = [0.08, 0.12, 0.84, 0.12]
+                    blocks.append(OCRBlock(text=line_text, bbox=bbox, confidence=0.92))
+            else:
+                raw_text = (parsed.get("ParsedText") or "").strip()
+                if raw_text:
+                    for idx, line_str in enumerate(
+                        [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+                    ):
+                        y_pos = min(0.85, 0.1 + idx * 0.12)
+                        blocks.append(
+                            OCRBlock(text=line_str, bbox=[0.08, round(y_pos, 4), 0.84, 0.1], confidence=0.88)
+                        )
+        return blocks
     except Exception as exc:
         logger.debug("OCR.space failed: %s", type(exc).__name__)
         return None

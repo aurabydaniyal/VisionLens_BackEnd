@@ -33,12 +33,12 @@ def get_engine() -> AsyncEngine:
         engine_kwargs = {
             "echo": False,
             "future": True,
-            "pool_pre_ping": False,
+            "pool_pre_ping": True,
             "connect_args": connect_args,
         }
         if not db_url.startswith("sqlite"):
             engine_kwargs["pool_size"] = 3
-            engine_kwargs["max_overflow"] = 5
+            engine_kwargs["max_overflow"] = 2
             engine_kwargs["pool_recycle"] = 300
             engine_kwargs["pool_timeout"] = 30
 

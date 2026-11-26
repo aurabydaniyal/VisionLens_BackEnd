@@ -164,18 +164,23 @@ def enhance_frame_for_ocr(image_bytes: bytes) -> tuple[bytes, int, int]:
     except InvalidImageError:
         raise
     except Exception:
-        # Pillow fallback if OpenCV is unavailable in a lightweight test environment
-        from PIL import Image
+        # Lean serverless RAM preprocessing via Pillow (autocontrast + unsharp mask + 960px Q=75)
+        from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 
         with Image.open(io.BytesIO(image_bytes)) as pil_img:
             rgb = pil_img.convert("RGB")
             w, h = rgb.size
             if max(w, h) > 960:
-                rgb.thumbnail((960, 960))
+                rgb.thumbnail((960, 960), Image.Resampling.LANCZOS)
                 w, h = rgb.size
+            rgb = ImageOps.autocontrast(rgb, cutoff=1)
+            rgb = ImageEnhance.Contrast(rgb).enhance(1.18)
+            rgb = rgb.filter(ImageFilter.UnsharpMask(radius=1.2, percent=135, threshold=3))
             out = io.BytesIO()
-            rgb.save(out, format="JPEG", quality=75)
-            return out.getvalue(), w, h
+            rgb.save(out, format="JPEG", quality=75, optimize=True)
+            out_bytes = out.getvalue()
+            del rgb, out
+            return out_bytes, w, h
 
 
 def crop_around_tap(

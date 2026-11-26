@@ -2,16 +2,9 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "functions": {
     "main.py": {
-      "maxDuration": 30,
-      "excludeFiles": "{tests/**,readme/**,Dockerfile,docker-compose.yml,.venv/**,models/**,*.sqlite3,*.db,**/__pycache__/**,**/*.pyc,**/opencv_videoio_ffmpeg*,**/cv2/qt/**}"
+      "maxDuration": 30
     }
   },
-  "rewrites": [
-    {
-      "source": "/(.*)",
-      "destination": "/main.py"
-    }
-  ],
   "crons": [
     {
       "path": "/api/v1/internal/cleanup",

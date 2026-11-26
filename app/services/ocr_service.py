@@ -206,7 +206,8 @@ async def extract_text_blocks(
     if blocks:
         return blocks
 
-    if allow_gemini_fallback:
+    # Fallback to Gemini Vision OCR for Plus users, or when local RapidOCR is absent on serverless
+    if allow_gemini_fallback or _get_rapid_ocr() is None:
         blocks = await _ocr_via_gemini(jpeg_bytes)
         if blocks:
             return blocks

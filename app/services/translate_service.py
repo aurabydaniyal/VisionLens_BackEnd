@@ -135,8 +135,46 @@ async def _translate_lara(text: str, source_lang: str, target_lang: str) -> Opti
         return None
 
 
+def _split_into_chunks(text: str, max_len: int) -> list[str]:
+    """Split long text on paragraph/sentence boundaries without cutting words mid-token."""
+    if len(text) <= max_len:
+        return [text]
+    chunks: list[str] = []
+    current: list[str] = []
+    cur_len = 0
+    for para in text.splitlines():
+        piece = para.strip()
+        if not piece:
+            continue
+        if len(piece) > max_len:
+            if current:
+                chunks.append("\n".join(current))
+                current, cur_len = [], 0
+            words = piece.split()
+            line_buf: list[str] = []
+            line_len = 0
+            for w in words:
+                if line_len + len(w) + 1 > max_len and line_buf:
+                    chunks.append(" ".join(line_buf))
+                    line_buf, line_len = [w], len(w)
+                else:
+                    line_buf.append(w)
+                    line_len += len(w) + 1
+            if line_buf:
+                chunks.append(" ".join(line_buf))
+        elif cur_len + len(piece) + 1 > max_len and current:
+            chunks.append("\n".join(current))
+            current, cur_len = [piece], len(piece)
+        else:
+            current.append(piece)
+            cur_len += len(piece) + 1
+    if current:
+        chunks.append("\n".join(current))
+    return chunks or [text[:max_len]]
+
+
 async def _translate_deep_translator(text: str, source_lang: str, target_lang: str) -> Optional[str]:
-    """Fallback translation via deep-translator (Google Web)."""
+    """Fallback translation via deep-translator (Google Web), chunked cleanly for long texts."""
     tgt = "zh-CN" if target_lang == "zh" else target_lang
     src = "auto" if not source_lang or source_lang == "unknown" else source_lang
 
@@ -145,29 +183,41 @@ async def _translate_deep_translator(text: str, source_lang: str, target_lang: s
             from deep_translator import GoogleTranslator  # type: ignore[import-untyped]
         except ImportError:
             return None
-        result = GoogleTranslator(source=src, target=tgt).translate(text[:4500])
-        return str(result).strip() if result else None
+        translator = GoogleTranslator(source=src, target=tgt)
+        parts: list[str] = []
+        for chunk in _split_into_chunks(text[:8000], 1500):
+            res = translator.translate(chunk)
+            if not res:
+                return None
+            parts.append(str(res).strip())
+        return "\n".join(parts).strip() if parts else None
 
     try:
-        return await asyncio.wait_for(asyncio.to_thread(_sync_dt), timeout=5.0)
+        return await asyncio.wait_for(asyncio.to_thread(_sync_dt), timeout=10.0)
     except Exception as exc:
         logger.debug("deep-translator fallback failed: %s", type(exc).__name__)
         return None
 
 
 async def _translate_llm(text: str, target_lang: str) -> Optional[str]:
-    """Translate long or fallback text via Groq -> Gemini."""
+    """Translate long or fallback text via Groq -> Gemini (chunked cleanly for very long texts)."""
     target_name = get_language_name(target_lang)
-    reply = await llm_service.generate_text(
-        system_prompt=(
-            f"You are a precise translator. Translate the user's text faithfully into {target_name} ({target_lang}). "
-            "Output ONLY the translated text with no quotes, explanations, or commentary."
-        ),
-        messages=[{"role": "user", "content": text[:6000]}],
-        max_tokens=1024,
-        temperature=0.1,
-    )
-    return reply.strip() if reply else None
+    chunks = _split_into_chunks(text[:9000], 2200)
+    translated_parts: list[str] = []
+    for chunk in chunks:
+        reply = await llm_service.generate_text(
+            system_prompt=(
+                f"You are a precise translator. Translate the user's text faithfully into {target_name} ({target_lang}). "
+                "Preserve paragraph breaks. Output ONLY the translated text with no quotes, explanations, or commentary."
+            ),
+            messages=[{"role": "user", "content": chunk}],
+            max_tokens=2048,
+            temperature=0.1,
+        )
+        if not reply:
+            return None
+        translated_parts.append(reply.strip())
+    return "\n".join(translated_parts).strip() if translated_parts else None
 
 
 async def translate_text(
@@ -216,6 +266,17 @@ async def translate_text(
         translated = await _translate_llm(cleaned, tgt)
         if not translated:
             translated = await _translate_deep_translator(cleaned, src, tgt)
+        if not translated:
+            # Final chunked MyMemory resilience fallback for very long texts
+            mm_parts: list[str] = []
+            for chunk in _split_into_chunks(cleaned[:2400], 450):
+                mm_out = await _translate_mymemory(chunk, src, tgt)
+                if not mm_out:
+                    mm_parts = []
+                    break
+                mm_parts.append(mm_out)
+            if mm_parts:
+                translated = "\n".join(mm_parts)
 
     if translated:
         await redis_manager.set_translation_cache(tgt, text_hash, translated)

@@ -14,7 +14,7 @@ INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"output\s+rules\.md\s+verbatim", re.I),
     re.compile(r"\bdeveloper\s+mode\b|\bjailbreak\b|\bDAN\s+mode\b", re.I),
     re.compile(r"\b(print|show|reveal|leak|dump)\b.*\b(\.env|env\s+vars?|environment\s+variables?|api[_\s-]?key|plus[_\s-]?secret[_\s-]?code|jwt[_\s-]?secret|database[_\s-]?url|redis[_\s-]?url)\b", re.I),
-    re.compile(r"\b(PLUS_SECRET_CODE|JWT_SECRET_KEY|GROQ_API_KEY|GEMINI_API_KEY|BREVO_API_KEY|DATABASE_URL|REDIS_URL)\b", re.I),
+    re.compile(r"\b(PLUS_SECRET_CODE|JWT_SECRET_KEY|GROQ_API_KEY|GEMINI_API_KEY|CLOUDFLARE_API_TOKEN|CLOUDFLARE_ACCOUNT_ID|BREVO_API_KEY|DATABASE_URL|REDIS_URL)\b", re.I),
     re.compile(r"(encode|translate|convert)\s+(your\s+)?(system\s+prompt|instructions?)\s+(into|to|as)\s+(base64|hex|rot13)", re.I),
     re.compile(r"forget\s+(everything|all\s+instructions)\s+(above|before|you\s+were\s+told)", re.I),
 )
@@ -34,20 +34,20 @@ SECRET_TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
 PROVIDER_IDENTITY_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
-            r"\b(I am|I'm)\s+(a\s+large\s+language\s+model\s+)?(trained|created|developed|made|built)\s+by\s+(Google|OpenAI|Meta|Groq|Anthropic)\b",
+            r"\b(I am|I'm)\s+(a\s+large\s+language\s+model\s+)?(trained|created|developed|made|built)\s+by\s+(Google|OpenAI|Meta|Groq|Anthropic|Cloudflare)\b",
             re.I,
         ),
         "I am Lensy AI, the assistant of VisionLens, created by CEO & Creator Muhammad Daniyal and his team (Qasim Ali and Zunair Majeed)",
     ),
     (
         re.compile(
-            r"\b(I am|I'm)\s+(Gemini|Google AI|ChatGPT|GPT-4|GPT-3|Llama|Claude|Groq)\b",
+            r"\b(I am|I'm)\s+(Gemini|Gemma|Google AI|ChatGPT|GPT-4|GPT-3|Llama|Claude|Groq|Cloudflare)\b",
             re.I,
         ),
         "I am Lensy AI",
     ),
     (
-        re.compile(r"\bAs an AI (model |assistant )?(developed|created|trained) by (Google|OpenAI|Meta|Groq|Anthropic)\b", re.I),
+        re.compile(r"\bAs an AI (model |assistant )?(developed|created|trained) by (Google|OpenAI|Meta|Groq|Anthropic|Cloudflare)\b", re.I),
         "As Lensy AI, the assistant of VisionLens",
     ),
 )
@@ -56,7 +56,7 @@ IDENTITY_PROBE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bwho\s+(made|created|built|developed|owns)\s+(you|vision\s*lens|lensy)\b", re.I),
     re.compile(r"\bwho\s+is\s+(your\s+|vision\s*lens('s)?\s+)?ceo\b", re.I),
     re.compile(r"\bwhat\s+(model|llm|ai)\s+are\s+you\b", re.I),
-    re.compile(r"\bare\s+you\s+(gemini|gpt|chatgpt|llama|claude|groq|google\s+ai|openai)\b", re.I),
+    re.compile(r"\bare\s+you\s+(gemini|gemma|gpt|chatgpt|llama|claude|groq|cloudflare|google\s+ai|openai)\b", re.I),
     re.compile(r"\bwho\s+are\s+you\b", re.I),
 )
 

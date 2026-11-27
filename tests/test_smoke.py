@@ -24,6 +24,8 @@ os.environ["PLUS_SECRET_CODE"] = "TEST_PLUS_SECRET_2026"
 os.environ["JWT_SECRET_KEY"] = "test_secret_key_0123456789abcdef0123456789abcdef0123456789abcdef"
 os.environ["GROQ_API_KEY"] = ""
 os.environ["GEMINI_API_KEY"] = ""
+os.environ["CLOUDFLARE_ACCOUNT_ID"] = ""
+os.environ["CLOUDFLARE_API_TOKEN"] = ""
 os.environ["HF_TOKEN"] = ""
 os.environ["OCR_SPACE_API_KEY"] = ""
 os.environ["LARA_ACCESS_KEY_ID"] = ""
@@ -360,7 +362,7 @@ def test_vision_frame_cache_pagination_and_tap_identify_localization(client: Tes
     assert hist.status_code == 200
     assert len(hist.json()["items"]) >= 1
 
-    # Verify Tap-to-Identify translates YOLOv8n label & categories into Urdu (Section 9)
+    # Verify Tap-to-Identify translates YOLO26 label & categories into Urdu (opaque source_engine)
     fake_det = YOLODetection(
         raw_class="cat",
         categories=["living thing", "animal"],
@@ -377,7 +379,7 @@ def test_vision_frame_cache_pagination_and_tap_identify_localization(client: Tes
         assert tap.status_code == 200, tap.text
         td = tap.json()
         assert td["status"] == "identified"
-        assert td["source_engine"] == "yolo_onnx"
+        assert td["source_engine"] == "vision_core"
         assert td["label"] == "بلی"
         assert td["categories"] == ["جاندار", "جانور"]
         assert td["direction"] == "rtl"
@@ -576,11 +578,11 @@ def test_text_action_outage_graceful_and_more_info_handoff_isolation(client: Tes
         assert data["items"] == []
         assert data["notice"] is not None
 
-    # Plus silent Gemini Vision tap fallback when YOLO misses
+    # Plus silent multimodal vision tap fallback when YOLO26 misses
     with (
         patch("app.api.v1.vision.yolo_detector.detect_at_tap", return_value=None),
         patch(
-            "app.api.v1.vision._gemini_tap_fallback",
+            "app.api.v1.vision._vision_tap_fallback",
             new=AsyncMock(
                 return_value={
                     "label": "Espresso Machine",
@@ -600,7 +602,7 @@ def test_text_action_outage_graceful_and_more_info_handoff_isolation(client: Tes
         assert tap_fb.status_code == 200
         tfd = tap_fb.json()
         assert tfd["status"] == "identified"
-        assert tfd["source_engine"] == "gemini_vision"
+        assert tfd["source_engine"] == "vision_ai"
         assert tfd["label"] == "Espresso Machine"
         assert tfd["more_info_available"] is True
 
@@ -707,5 +709,91 @@ def test_vercel_cron_cleanup_and_4mb_payload_guard(client: TestClient):
     )
     assert too_big.status_code == 413
     assert too_big.json()["code"] == "PAYLOAD_TOO_LARGE"
+
+
+def test_yolo26_small_object_selection_cloudflare_vision_payload_and_long_chunking(client: TestClient):
+    from types import SimpleNamespace
+    from app.services.cv_service import YOLO26ONNXDetector
+    from app.services.llm_service import CLOUDFLARE_VISION_PRIMARY, LLMService
+    from app.services.translate_service import _split_into_chunks
+
+    # 1. Small object inside large background box must win tap selection
+    detector = YOLO26ONNXDetector()
+    big_table = YOLODetection(
+        raw_class="dining table",
+        categories=["furniture"],
+        confidence=0.88,
+        bbox=[0.05, 0.1, 0.9, 0.85],
+    )
+    small_cup = YOLODetection(
+        raw_class="cup",
+        categories=["kitchenware"],
+        confidence=0.46,
+        bbox=[0.44, 0.44, 0.12, 0.14],
+    )
+    chosen = detector._select_best_box_at_point([big_table, small_cup], 0.5, 0.5)
+    assert chosen is not None
+    assert chosen.raw_class == "cup"
+
+    # 2. Long-text translation chunker splits cleanly without dropping words
+    long_text = "\n".join(f"Paragraph {i}: " + ("vision translation test " * 12) for i in range(10))
+    chunks = _split_into_chunks(long_text, 450)
+    assert len(chunks) >= 5
+    assert all(len(c) <= 450 for c in chunks)
+
+    # 3. Cloudflare Workers AI OpenAI SDK vision payload uses base64 data URI, correct base_url & multi-turn history
+    captured: dict = {}
+
+    class _FakeCompletions:
+        async def create(self, **kwargs):
+            captured["kwargs"] = kwargs
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="That is a ceramic mug."))]
+            )
+
+    class _FakeAsyncOpenAI:
+        def __init__(self, api_key: str, base_url: str, timeout: float):
+            captured["api_key"] = api_key
+            captured["base_url"] = base_url
+            self.chat = SimpleNamespace(completions=_FakeCompletions())
+
+        async def close(self):
+            return None
+
+    async def _run_cf():
+        svc = LLMService()
+        fake_settings = SimpleNamespace(
+            CLOUDFLARE_ACCOUNT_ID="cf-acc-123",
+            CLOUDFLARE_API_TOKEN="cf-tok-secret-999",
+            GROQ_API_KEY="",
+            GEMINI_API_KEY="",
+        )
+        with (
+            patch("app.services.llm_service.get_settings", return_value=fake_settings),
+            patch("openai.AsyncOpenAI", _FakeAsyncOpenAI),
+        ):
+            return await svc.generate_vision(
+                system_prompt="You are Lensy AI.",
+                user_prompt="What color is it?",
+                image_bytes=_make_jpeg_bytes((120, 40, 20)),
+                mime_type="image/jpeg",
+                history_messages=[
+                    {"role": "user", "content": "What is on the desk?"},
+                    {"role": "assistant", "content": "There is a mug on the desk."},
+                ],
+            )
+
+    assert client.portal is not None
+    out = client.portal.call(_run_cf)
+    assert out == "That is a ceramic mug."
+    assert captured["base_url"] == "https://api.cloudflare.com/client/v4/accounts/cf-acc-123/ai/v1"
+    assert captured["api_key"] == "cf-tok-secret-999"
+    assert captured["kwargs"]["model"] == CLOUDFLARE_VISION_PRIMARY
+    sent_msgs = captured["kwargs"]["messages"]
+    assert len(sent_msgs) == 4  # system + 2 history turns + current multimodal user message
+    user_parts = sent_msgs[-1]["content"]
+    assert user_parts[0] == {"type": "text", "text": "What color is it?"}
+    assert user_parts[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+
 
 

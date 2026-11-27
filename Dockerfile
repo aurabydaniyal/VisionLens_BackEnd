@@ -10,7 +10,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     YOLO_CONFIG_DIR=/tmp/ultralytics \
     TMPDIR=/tmp \
     MPLCONFIGDIR=/tmp/mpl \
-    YOLO_MODEL_PATH=/app/models/yolov8n.onnx \
+    YOLO_MODEL_PATH=/app/models/yolo26s.onnx \
     PORT=10000
 
 WORKDIR /app
@@ -30,12 +30,15 @@ RUN pip install --upgrade pip && \
     (pip uninstall -y opencv-python 2>/dev/null || true) && \
     pip install --no-cache-dir --force-reinstall --no-deps opencv-python-headless
 
-# Pre-download locked YOLOv8n ONNX model artifact with resilient fallback
+# Pre-download YOLO26s ONNX model artifact with resilient fallback
 RUN mkdir -p /app/models && \
     (curl -fsSL --retry 2 --connect-timeout 10 --max-time 90 \
-      -o /app/models/yolov8n.onnx \
-      "https://huggingface.co/Kalray/yolov8/resolve/main/yolov8n.onnx" \
-    || rm -f /app/models/yolov8n.onnx)
+      -o /app/models/yolo26s.onnx \
+      "https://huggingface.co/prithivMLmods/YOLO26-ONNX/resolve/main/yolo26s/yolo26s.onnx" \
+    || curl -fsSL --retry 2 --connect-timeout 10 --max-time 90 \
+      -o /app/models/yolo26s.onnx \
+      "https://huggingface.co/zwh20081/yolo26-onnx/resolve/main/yolo26s.onnx" \
+    || rm -f /app/models/yolo26s.onnx)
 
 # Copy backend source and public knowledge base (seeded into pgvector Row #1)
 COPY rules.md /app/rules.md

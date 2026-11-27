@@ -17,6 +17,7 @@ deep-translator>=1.11.4
 lara-sdk>=1.1.0
 groq>=0.12.0
 google-genai>=1.0.0
+openai>=1.58.0
 pypdf>=5.1.0
 python-docx>=1.1.2
 edge-tts>=6.1.12

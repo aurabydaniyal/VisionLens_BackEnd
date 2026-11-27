@@ -264,6 +264,31 @@ class RedisCacheManager:
         async with self._lock:
             self._trans_fallback[key] = translated
 
+    # --- Short-Lived Ephemeral Session Image Context (10 min RAM/Redis for multi-turn image Q&A) ---
+
+    async def set_session_image_cache(
+        self, user_id: str, session_id: str, image_b64: str, mime_type: str, ttl_seconds: int = 600
+    ) -> None:
+        key = f"lensy:img:{user_id}:{session_id}"
+        payload = json.dumps({"b64": image_b64, "mime": mime_type})
+        await self.set_raw(key, payload, ttl_seconds)
+
+    async def get_session_image_cache(
+        self, user_id: str, session_id: str
+    ) -> Optional[tuple[str, str]]:
+        raw = await self.get_raw(f"lensy:img:{user_id}:{session_id}")
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+            b64 = str(data.get("b64") or "")
+            mime = str(data.get("mime") or "image/jpeg")
+            if b64:
+                return b64, mime
+        except Exception:
+            pass
+        return None
+
     # --- 40s OTP Storage & Verification Attempts ---
 
     async def store_otp(self, email: str, otp_hash: str, ttl_seconds: int) -> None:

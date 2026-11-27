@@ -1,10 +1,11 @@
-"""100% Ephemeral RAM CV pipeline: image validation, OpenCV CLAHE enhancement, locked yolov8n.onnx & RAM cropper."""
+"""100% Ephemeral RAM CV pipeline: image validation, preprocessing, YOLO26 ONNX detector & RAM cropper."""
 
 from __future__ import annotations
 
 import io
 import logging
 import math
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -13,7 +14,7 @@ from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
-# Standard 80 COCO class names matching yolov8n.onnx output indices 0..79
+# Standard 80 COCO class names matching YOLO26 ONNX output indices 0..79
 COCO_CLASSES: tuple[str, ...] = (
     "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat",
     "traffic light", "fire hydrant", "stop sign", "parking meter", "bench", "bird", "cat",
@@ -43,6 +44,21 @@ COCO_CATEGORY_MAP: dict[str, list[str]] = {
     **{c: ["appliance", "household"] for c in ("microwave", "oven", "toaster", "sink", "refrigerator")},
     **{c: ["household", "object"] for c in ("book", "clock", "vase", "scissors", "teddy bear", "hair drier", "toothbrush")},
 }
+
+YOLO26_DOWNLOAD_SOURCES: tuple[tuple[str, str], ...] = (
+    (
+        "/tmp/yolo26s.onnx",
+        "https://huggingface.co/prithivMLmods/YOLO26-ONNX/resolve/main/yolo26s/yolo26s.onnx",
+    ),
+    (
+        "/tmp/yolo26s.onnx",
+        "https://huggingface.co/zwh20081/yolo26-onnx/resolve/main/yolo26s.onnx",
+    ),
+    (
+        "/tmp/yolo26n.onnx",
+        "https://huggingface.co/prithivMLmods/YOLO26-ONNX/resolve/main/yolo26n/yolo26n.onnx",
+    ),
+)
 
 
 class InvalidImageError(Exception):
@@ -107,10 +123,23 @@ def validate_image_bytes(data: bytes, max_bytes: int) -> str:
     return mime
 
 
-def enhance_frame_for_ocr(image_bytes: bytes) -> tuple[bytes, int, int]:
-    """Adaptive OpenCV RAM preprocessing (max_width=960px, CLAHE contrast, JPEG quality=75).
+def compress_image_for_chat_cache(image_bytes: bytes, max_dim: int = 960, quality: int = 78) -> tuple[bytes, str]:
+    """Shrink an uploaded chat image in RAM so ephemeral multi-turn Q&A cache stays fast and lean."""
+    from PIL import Image
 
-    Strictly volatile memory: explicitly frees all intermediate NumPy arrays before returning.
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        rgb = img.convert("RGB")
+        if max(rgb.size) > max_dim:
+            rgb.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+        out = io.BytesIO()
+        rgb.save(out, format="JPEG", quality=quality, optimize=True)
+        return out.getvalue(), "image/jpeg"
+
+
+def enhance_frame_for_ocr(image_bytes: bytes) -> tuple[bytes, int, int]:
+    """Adaptive RAM preprocessing (max_width=960px, contrast & sharpen, JPEG quality=75).
+
+    Strictly volatile memory: explicitly frees all intermediate buffers before returning.
     Returns `(jpeg_bytes, width, height)`.
     """
     try:
@@ -136,7 +165,6 @@ def enhance_frame_for_ocr(image_bytes: bytes) -> tuple[bytes, int, int]:
             img = resized
             h, w = img.shape[:2]
 
-        # Adaptive lighting & local contrast enhancement on LAB luminance channel
         lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
         del img
         l_ch, a_ch, b_ch = cv2.split(lab)
@@ -149,7 +177,6 @@ def enhance_frame_for_ocr(image_bytes: bytes) -> tuple[bytes, int, int]:
         enhanced = cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
         del merged
 
-        # Mild unsharp mask to crisp text edges without introducing noise
         blur = cv2.GaussianBlur(enhanced, (0, 0), sigmaX=1.0)
         sharpened = cv2.addWeighted(enhanced, 1.35, blur, -0.35, 0)
         del enhanced, blur
@@ -164,7 +191,6 @@ def enhance_frame_for_ocr(image_bytes: bytes) -> tuple[bytes, int, int]:
     except InvalidImageError:
         raise
     except Exception:
-        # Lean serverless RAM preprocessing via Pillow (autocontrast + unsharp mask + 960px Q=75)
         from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 
         with Image.open(io.BytesIO(image_bytes)) as pil_img:
@@ -183,43 +209,50 @@ def enhance_frame_for_ocr(image_bytes: bytes) -> tuple[bytes, int, int]:
             return out_bytes, w, h
 
 
+def _compute_tap_crop_box(
+    width: int, height: int, tap_x: float, tap_y: float, crop_ratio: float = 0.45
+) -> tuple[int, int, int, int]:
+    """Compute integer crop rectangle `(left, top, right, bottom)` centered around normalized tap."""
+    tx = max(0.0, min(1.0, tap_x)) * width
+    ty = max(0.0, min(1.0, tap_y)) * height
+    half_w = max(96, int(width * crop_ratio * 0.5))
+    half_h = max(96, int(height * crop_ratio * 0.5))
+    left = max(0, int(tx - half_w))
+    top = max(0, int(ty - half_h))
+    right = min(width, int(tx + half_w))
+    bottom = min(height, int(ty + half_h))
+    if right - left < 32 or bottom - top < 32:
+        return 0, 0, width, height
+    return left, top, right, bottom
+
+
 def crop_around_tap(
     image_bytes: bytes,
     tap_x: float,
     tap_y: float,
     crop_ratio: float = 0.45,
 ) -> bytes:
-    """Create a silent RAM JPEG crop centered around `(tap_x, tap_y)` for Plus Gemini fallback."""
+    """Create a silent RAM JPEG crop centered around `(tap_x, tap_y)` for vision fallback."""
     from PIL import Image
 
     with Image.open(io.BytesIO(image_bytes)) as img:
         rgb = img.convert("RGB")
         w, h = rgb.size
-        tx = max(0.0, min(1.0, tap_x)) * w
-        ty = max(0.0, min(1.0, tap_y)) * h
-        half_w = max(96, int(w * crop_ratio * 0.5))
-        half_h = max(96, int(h * crop_ratio * 0.5))
-        left = max(0, int(tx - half_w))
-        top = max(0, int(ty - half_h))
-        right = min(w, int(tx + half_w))
-        bottom = min(h, int(ty + half_h))
-        if right - left < 32 or bottom - top < 32:
-            cropped = rgb
-        else:
-            cropped = rgb.crop((left, top, right, bottom))
+        left, top, right, bottom = _compute_tap_crop_box(w, h, tap_x, tap_y, crop_ratio)
+        cropped = rgb.crop((left, top, right, bottom))
         if max(cropped.size) > 768:
-            cropped.thumbnail((768, 768))
+            cropped.thumbnail((768, 768), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
-        cropped.save(buf, format="JPEG", quality=85)
+        cropped.save(buf, format="JPEG", quality=86)
         return buf.getvalue()
 
 
-class YOLOv8nONNXDetector:
-    """Locked YOLOv8n ONNX detector (`640x640`, float32 NCHW, conf>=0.45, NMS IoU=0.45)."""
+class YOLO26ONNXDetector:
+    """Ultralytics YOLO26 ONNX detector (`640x640`, NMS-free `(1, 300, 6)` + raw fallback) with small-object tuning."""
 
-    CONF_THRESHOLD = 0.45
+    CONF_THRESHOLD = 0.28
     NMS_IOU_THRESHOLD = 0.45
-    TAP_RADIUS = 0.06
+    TAP_RADIUS = 0.08
     INPUT_SIZE = 640
 
     def __init__(self) -> None:
@@ -231,32 +264,35 @@ class YOLOv8nONNXDetector:
         settings = get_settings()
         candidates = [
             Path(settings.YOLO_MODEL_PATH),
-            Path("/tmp/yolov8n.onnx"),
-            Path("/app/models/yolov8n.onnx"),
-            Path("models/yolov8n.onnx"),
+            Path("/tmp/yolo26s.onnx"),
+            Path("/app/models/yolo26s.onnx"),
+            Path("models/yolo26s.onnx"),
+            Path("/tmp/yolo26n.onnx"),
+            Path("/app/models/yolo26n.onnx"),
+            Path("models/yolo26n.onnx"),
         ]
         for candidate in candidates:
-            if candidate.exists() and candidate.is_file() and candidate.stat().st_size > 100_000:
+            if candidate.exists() and candidate.is_file() and candidate.stat().st_size > 1_000_000:
                 return candidate
 
-        # On read-only serverless (Vercel), lazily cache yolov8n.onnx into ephemeral /tmp once per warm container
-        import os
-
+        # On read-only serverless (Vercel), lazily cache YOLO26 ONNX into ephemeral /tmp once per warm container
         if os.getenv("VERCEL"):
-            tmp_target = Path("/tmp/yolov8n.onnx")
             try:
                 import httpx
 
-                with httpx.Client(timeout=15.0, follow_redirects=True) as client:
-                    resp = client.get(
-                        "https://huggingface.co/Kalray/yolov8/resolve/main/yolov8n.onnx"
-                    )
-                    if resp.status_code == 200 and len(resp.content) > 100_000:
-                        tmp_target.write_bytes(resp.content)
-                        logger.info("Cached yolov8n.onnx lazily into /tmp/yolov8n.onnx.")
-                        return tmp_target
+                with httpx.Client(timeout=20.0, follow_redirects=True) as client:
+                    for target_str, url in YOLO26_DOWNLOAD_SOURCES:
+                        try:
+                            resp = client.get(url)
+                            if resp.status_code == 200 and len(resp.content) > 1_000_000:
+                                tmp_target = Path(target_str)
+                                tmp_target.write_bytes(resp.content)
+                                logger.info("Cached YOLO26 ONNX lazily into %s.", tmp_target)
+                                return tmp_target
+                        except Exception:
+                            continue
             except Exception as exc:
-                logger.warning("Lazy /tmp yolov8n.onnx fetch skipped (%s).", type(exc).__name__)
+                logger.warning("Lazy /tmp YOLO26 ONNX fetch skipped (%s).", type(exc).__name__)
         return None
 
     def _ensure_session(self) -> bool:
@@ -268,7 +304,7 @@ class YOLOv8nONNXDetector:
 
         model_path = self._resolve_model_path()
         if model_path is None:
-            logger.info("yolov8n.onnx artifact not found locally; tap-identify will gracefully fallback.")
+            logger.info("YOLO26 ONNX artifact not found locally; tap-identify will gracefully fallback.")
             return False
 
         try:
@@ -285,10 +321,10 @@ class YOLOv8nONNXDetector:
                 providers=["CPUExecutionProvider"],
             )
             self._input_name = self._session.get_inputs()[0].name
-            logger.info("Loaded locked yolov8n.onnx from %s.", model_path)
+            logger.info("Loaded YOLO26 ONNX detector from %s.", model_path)
             return True
         except Exception as exc:
-            logger.warning("Failed to load yolov8n.onnx (%s); graceful degradation enabled.", type(exc).__name__)
+            logger.warning("Failed to load YOLO26 ONNX (%s); graceful degradation enabled.", type(exc).__name__)
             self._session = None
             return False
 
@@ -324,43 +360,73 @@ class YOLOv8nONNXDetector:
             ]
         return kept
 
-    def detect_all(self, image_bytes: bytes) -> list[YOLODetection]:
-        """Run locked yolov8n.onnx detection on ephemeral RAM bytes."""
-        if not self._ensure_session() or self._session is None or self._input_name is None:
+    def _run_pil_image(self, rgb_img) -> list[YOLODetection]:  # type: ignore[no-untyped-def]
+        """Run YOLO26 ONNX inference on an in-memory PIL RGB image (supports NMS-free & raw tensors)."""
+        import numpy as np
+        from PIL import Image
+
+        orig_w, orig_h = rgb_img.size
+        if orig_w <= 0 or orig_h <= 0:
             return []
 
-        try:
-            import numpy as np
-            from PIL import Image
+        # Letterbox to 640x640 preserving aspect ratio
+        scale = min(self.INPUT_SIZE / orig_w, self.INPUT_SIZE / orig_h)
+        new_w = max(1, int(round(orig_w * scale)))
+        new_h = max(1, int(round(orig_h * scale)))
+        pad_x = (self.INPUT_SIZE - new_w) // 2
+        pad_y = (self.INPUT_SIZE - new_h) // 2
 
-            with Image.open(io.BytesIO(image_bytes)) as pil_img:
-                rgb = pil_img.convert("RGB")
-                orig_w, orig_h = rgb.size
-                # Letterbox to 640x640 preserving aspect ratio
-                scale = min(self.INPUT_SIZE / orig_w, self.INPUT_SIZE / orig_h)
-                new_w = int(round(orig_w * scale))
-                new_h = int(round(orig_h * scale))
-                pad_x = (self.INPUT_SIZE - new_w) // 2
-                pad_y = (self.INPUT_SIZE - new_h) // 2
+        resized = rgb_img.resize((new_w, new_h), Image.Resampling.BILINEAR)
+        canvas = Image.new("RGB", (self.INPUT_SIZE, self.INPUT_SIZE), (114, 114, 114))
+        canvas.paste(resized, (pad_x, pad_y))
 
-                resized = rgb.resize((new_w, new_h), Image.Resampling.BILINEAR)
-                canvas = Image.new("RGB", (self.INPUT_SIZE, self.INPUT_SIZE), (114, 114, 114))
-                canvas.paste(resized, (pad_x, pad_y))
+        arr = np.asarray(canvas, dtype=np.float32) / 255.0
+        tensor = np.transpose(arr, (2, 0, 1))[None, ...]  # [1, 3, 640, 640]
+        del arr
 
-                arr = np.asarray(canvas, dtype=np.float32) / 255.0
-                tensor = np.transpose(arr, (2, 0, 1))[None, ...]  # [1, 3, 640, 640]
-                del arr
+        outputs = self._session.run(None, {self._input_name: tensor})  # type: ignore[union-attr]
+        del tensor
+        preds = outputs[0]
+        del outputs
 
-            outputs = self._session.run(None, {self._input_name: tensor})
-            del tensor
-            preds = outputs[0]  # Expected [1, 84, 8400]
-            del outputs
-            if preds.ndim == 3:
-                preds = preds[0]
+        if preds.ndim == 3:
+            preds = preds[0]
+
+        raw_candidates: list[tuple[tuple[float, float, float, float], float, int]] = []
+
+        # Native YOLO26 end-to-end NMS-free output: [N, 6] => [x1, y1, x2, y2, conf, class_id]
+        if preds.ndim == 2 and preds.shape[1] == 6:
+            confs = preds[:, 4]
+            mask = confs >= self.CONF_THRESHOLD
+            for row in preds[mask]:
+                x1_in, y1_in, x2_in, y2_in = float(row[0]), float(row[1]), float(row[2]), float(row[3])
+                conf = float(row[4])
+                cls_id = int(round(float(row[5])))
+
+                # Handle both 640px coordinates and normalized [0..1] exports safely
+                if max(x2_in, y2_in) <= 1.5:
+                    x1_in *= self.INPUT_SIZE
+                    y1_in *= self.INPUT_SIZE
+                    x2_in *= self.INPUT_SIZE
+                    y2_in *= self.INPUT_SIZE
+
+                x1 = (x1_in - pad_x) / scale
+                y1 = (y1_in - pad_y) / scale
+                x2 = (x2_in - pad_x) / scale
+                y2 = (y2_in - pad_y) / scale
+
+                nx1 = max(0.0, min(1.0, x1 / orig_w))
+                ny1 = max(0.0, min(1.0, y1 / orig_h))
+                nx2 = max(0.0, min(1.0, x2 / orig_w))
+                ny2 = max(0.0, min(1.0, y2 / orig_h))
+                if nx2 <= nx1 or ny2 <= ny1:
+                    continue
+                raw_candidates.append(((nx1, ny1, nx2, ny2), conf, cls_id))
+            kept = self._nms(raw_candidates)
+        else:
+            # Fallback for raw grid export: [84, 8400] or [8400, 84]
             if preds.shape[0] == 84:
-                preds = preds.T  # [8400, 84]
-
-            raw_candidates: list[tuple[tuple[float, float, float, float], float, int]] = []
+                preds = preds.T
             scores_matrix = preds[:, 4:]
             class_ids = np.argmax(scores_matrix, axis=1)
             confidences = scores_matrix[np.arange(preds.shape[0]), class_ids]
@@ -380,46 +446,45 @@ class YOLOv8nONNXDetector:
                 if nx2 <= nx1 or ny2 <= ny1:
                     continue
                 raw_candidates.append(((nx1, ny1, nx2, ny2), float(conf), int(cls_id)))
-
-            del preds, scores_matrix, class_ids, confidences, mask
-
             kept = self._nms(raw_candidates)
-            results: list[YOLODetection] = []
-            for (nx1, ny1, nx2, ny2), conf, cls_id in kept:
-                if 0 <= cls_id < len(COCO_CLASSES):
-                    raw_cls = COCO_CLASSES[cls_id]
-                else:
-                    raw_cls = "object"
-                cats = COCO_CATEGORY_MAP.get(raw_cls, ["object"])
-                results.append(
-                    YOLODetection(
-                        raw_class=raw_cls,
-                        categories=cats,
-                        confidence=round(conf, 3),
-                        bbox=[
-                            round(nx1, 4),
-                            round(ny1, 4),
-                            round(nx2 - nx1, 4),
-                            round(ny2 - ny1, 4),
-                        ],
-                    )
+
+        results: list[YOLODetection] = []
+        for (nx1, ny1, nx2, ny2), conf, cls_id in kept:
+            raw_cls = COCO_CLASSES[cls_id] if 0 <= cls_id < len(COCO_CLASSES) else "object"
+            cats = COCO_CATEGORY_MAP.get(raw_cls, ["object"])
+            results.append(
+                YOLODetection(
+                    raw_class=raw_cls,
+                    categories=cats,
+                    confidence=round(conf, 3),
+                    bbox=[
+                        round(nx1, 4),
+                        round(ny1, 4),
+                        round(nx2 - nx1, 4),
+                        round(ny2 - ny1, 4),
+                    ],
                 )
-            return results
-        except Exception as exc:
-            logger.warning("YOLOv8n inference error: %s", type(exc).__name__)
+            )
+        return results
+
+    def detect_all(self, image_bytes: bytes) -> list[YOLODetection]:
+        """Run YOLO26 ONNX detection on ephemeral RAM bytes."""
+        if not self._ensure_session() or self._session is None or self._input_name is None:
             return []
 
-    def detect_at_tap(
-        self, image_bytes: bytes, tap_x: float, tap_y: float
+        try:
+            from PIL import Image
+
+            with Image.open(io.BytesIO(image_bytes)) as pil_img:
+                return self._run_pil_image(pil_img.convert("RGB"))
+        except Exception as exc:
+            logger.warning("YOLO26 inference error: %s", type(exc).__name__)
+            return []
+
+    def _select_best_box_at_point(
+        self, detections: list[YOLODetection], tx: float, ty: float
     ) -> Optional[YOLODetection]:
-        """Select highest-confidence box containing `(tap_x, tap_y)` or within 0.06 radius."""
-        detections = self.detect_all(image_bytes)
-        if not detections:
-            return None
-
-        tx = max(0.0, min(1.0, tap_x))
-        ty = max(0.0, min(1.0, tap_y))
-
+        """Pick the tightest high-confidence box at `(tx, ty)` so small objects beat giant backgrounds."""
         containing: list[YOLODetection] = []
         nearby: list[tuple[float, YOLODetection]] = []
 
@@ -436,11 +501,86 @@ class YOLOv8nONNXDetector:
                     nearby.append((dist, det))
 
         if containing:
-            return max(containing, key=lambda d: d.confidence)
+            # Favor tighter/smaller objects around the exact tap point over huge background boxes
+            def _tap_score(det: YOLODetection) -> float:
+                x, y, w, h = det.bbox
+                area = max(0.0004, w * h)
+                cx, cy = x + w * 0.5, y + h * 0.5
+                center_dist = math.hypot(cx - tx, cy - ty)
+                return det.confidence / ((area ** 0.35) + 0.06 + center_dist * 0.35)
+
+            return max(containing, key=_tap_score)
+
         if nearby:
-            nearby.sort(key=lambda pair: (-pair[1].confidence, pair[0]))
+            nearby.sort(key=lambda pair: (pair[0], -pair[1].confidence))
             return nearby[0][1]
         return None
 
+    def _detect_in_zoomed_tap_crop(
+        self, image_bytes: bytes, tx: float, ty: float
+    ) -> Optional[YOLODetection]:
+        """Second-pass zoomed detection around `(tx, ty)` to catch tiny or short objects."""
+        try:
+            from PIL import Image
 
-yolo_detector = YOLOv8nONNXDetector()
+            with Image.open(io.BytesIO(image_bytes)) as pil_img:
+                rgb = pil_img.convert("RGB")
+                w, h = rgb.size
+                left, top, right, bottom = _compute_tap_crop_box(w, h, tx, ty, crop_ratio=0.45)
+                crop_w = max(1, right - left)
+                crop_h = max(1, bottom - top)
+                if crop_w >= w * 0.85 and crop_h >= h * 0.85:
+                    return None
+                cropped = rgb.crop((left, top, right, bottom))
+                crop_dets = self._run_pil_image(cropped)
+                if not crop_dets:
+                    return None
+
+                # Tap point mapped inside crop normalized coordinates
+                rel_tx = max(0.0, min(1.0, (tx * w - left) / crop_w))
+                rel_ty = max(0.0, min(1.0, (ty * h - top) / crop_h))
+                best = self._select_best_box_at_point(crop_dets, rel_tx, rel_ty)
+                if best is None:
+                    return None
+
+                # Map box back to full-frame normalized coordinates
+                bx, by, bw, bh = best.bbox
+                full_x = max(0.0, min(1.0, (left + bx * crop_w) / w))
+                full_y = max(0.0, min(1.0, (top + by * crop_h) / h))
+                full_w = max(0.01, min(1.0 - full_x, (bw * crop_w) / w))
+                full_h = max(0.01, min(1.0 - full_y, (bh * crop_h) / h))
+                return YOLODetection(
+                    raw_class=best.raw_class,
+                    categories=best.categories,
+                    confidence=best.confidence,
+                    bbox=[round(full_x, 4), round(full_y, 4), round(full_w, 4), round(full_h, 4)],
+                )
+        except Exception:
+            return None
+
+    def detect_at_tap(
+        self, image_bytes: bytes, tap_x: float, tap_y: float
+    ) -> Optional[YOLODetection]:
+        """Run full-frame YOLO26 + zoomed small-object second pass around `(tap_x, tap_y)`."""
+        if not self._ensure_session():
+            return None
+
+        tx = max(0.0, min(1.0, tap_x))
+        ty = max(0.0, min(1.0, tap_y))
+
+        detections = self.detect_all(image_bytes)
+        best_full = self._select_best_box_at_point(detections, tx, ty) if detections else None
+
+        # If full-frame missed OR only matched a giant background box (>42% of screen), zoom into tap crop
+        full_area = (best_full.bbox[2] * best_full.bbox[3]) if best_full else 1.0
+        if best_full is None or full_area > 0.42:
+            zoomed = self._detect_in_zoomed_tap_crop(image_bytes, tx, ty)
+            if zoomed is not None:
+                zoomed_area = zoomed.bbox[2] * zoomed.bbox[3]
+                if best_full is None or zoomed_area < full_area * 0.75:
+                    return zoomed
+
+        return best_full
+
+
+yolo_detector = YOLO26ONNXDetector()

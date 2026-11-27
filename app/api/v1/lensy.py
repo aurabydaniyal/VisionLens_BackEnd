@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import gc
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -14,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import APIError, require_plus_user
 from app.core.config import get_settings
 from app.core.database import get_db
+from app.core.redis_client import redis_manager
 from app.models.tables import ChatMessage, ChatSession, Document, User
 from app.schemas.auth import MessageResponse
 from app.schemas.lensy import (
@@ -29,6 +32,7 @@ from app.schemas.lensy import (
 )
 from app.services.cv_service import (
     InvalidImageError,
+    compress_image_for_chat_cache,
     read_upload_limited,
     validate_image_bytes,
 )
@@ -131,12 +135,12 @@ async def _generate_lensy_reply(
     )
     system_prompt = build_lensy_system_prompt(target_lang, rag_context)
 
-    # 4. Load recent conversation history (last 8 turns)
+    # 4. Load recent conversation history (last 10 turns)
     hist_stmt = (
         select(ChatMessage)
         .where(ChatMessage.session_id == session.id, ChatMessage.user_id == user.id)
         .order_by(desc(ChatMessage.created_at))
-        .limit(8)
+        .limit(10)
     )
     recent_msgs = list(reversed((await db.execute(hist_stmt)).scalars().all()))
     llm_messages = [
@@ -144,21 +148,64 @@ async def _generate_lensy_reply(
         for m in recent_msgs
     ]
 
-    # 5. Execute Groq (primary) -> Gemini 2.5 Flash (fallback / multimodal image)
+    # Retain ephemeral session image context (10 min RAM/Redis) for multi-turn image Q&A follow-ups
+    effective_image_bytes = image_bytes
+    effective_image_mime = image_mime
+    if effective_image_bytes is not None:
+        try:
+            cached_bytes, cached_mime = await asyncio.to_thread(
+                compress_image_for_chat_cache, effective_image_bytes
+            )
+            await redis_manager.set_session_image_cache(
+                str(user.id),
+                str(session.id),
+                base64.b64encode(cached_bytes).decode("ascii"),
+                cached_mime,
+                ttl_seconds=600,
+            )
+        except Exception:
+            pass
+    else:
+        # Check if user is continuing a visual Q&A conversation on a recently uploaded image
+        had_recent_image = any(
+            isinstance(m.attachment_meta, dict) and m.attachment_meta.get("image_attached")
+            for m in recent_msgs[-5:]
+        )
+        has_user_doc_hit = any(
+            c.source_name != "VisionLens Knowledge Base" and c.score >= 0.35
+            for c in retrieved
+        )
+        if had_recent_image and not has_user_doc_hit:
+            cached_entry = await redis_manager.get_session_image_cache(
+                str(user.id), str(session.id)
+            )
+            if cached_entry:
+                try:
+                    effective_image_bytes = base64.b64decode(cached_entry[0])
+                    effective_image_mime = cached_entry[1]
+                except Exception:
+                    effective_image_bytes = None
+
+    # 5. Route:
+    # - Image reading & multi-turn visual Q&A: Cloudflare Workers AI (Gemma-4 -> Llama-3.2 Vision) -> Gemini -> Groq
+    # - Text / PDF / DOCX RAG Q&A: Groq (primary) -> Gemini (fallback)
     raw_reply: Optional[str] = None
-    if image_bytes is not None:
+    if effective_image_bytes is not None:
+        # Exclude the just-flushed current user message from prior history so it is not duplicated
+        prior_history = llm_messages[:-1] if llm_messages and llm_messages[-1]["role"] == "user" else llm_messages
         raw_reply = await llm_service.generate_vision(
             system_prompt=system_prompt,
             user_prompt=user_text,
-            image_bytes=image_bytes,
-            mime_type=image_mime,
-            max_tokens=800,
+            image_bytes=effective_image_bytes,
+            mime_type=effective_image_mime,
+            max_tokens=850,
+            history_messages=prior_history,
         )
     else:
         raw_reply = await llm_service.generate_text(
             system_prompt=system_prompt,
             messages=llm_messages,
-            max_tokens=800,
+            max_tokens=850,
             temperature=0.25,
         )
 

@@ -61,6 +61,8 @@ class Settings(BaseSettings):
     # --- AI & Vision APIs ---
     GROQ_API_KEY: str = ""
     GEMINI_API_KEY: str = ""
+    CLOUDFLARE_ACCOUNT_ID: str = ""
+    CLOUDFLARE_API_TOKEN: str = ""
     HF_TOKEN: str = ""
 
     # --- OCR & Translation APIs ---
@@ -76,7 +78,7 @@ class Settings(BaseSettings):
 
     # --- Local ONNX / Knowledge Base Paths ---
     YOLO_MODEL_PATH: str = Field(
-        default_factory=lambda: os.getenv("YOLO_MODEL_PATH", "/tmp/yolov8n.onnx")
+        default_factory=lambda: os.getenv("YOLO_MODEL_PATH", "/tmp/yolo26s.onnx")
     )
     RULES_MD_PATH: str = Field(default_factory=lambda: str(BACKEND_ROOT / "rules.md"))
 
@@ -175,6 +177,8 @@ class Settings(BaseSettings):
             self.CRON_SECRET,
             self.GROQ_API_KEY,
             self.GEMINI_API_KEY,
+            self.CLOUDFLARE_ACCOUNT_ID,
+            self.CLOUDFLARE_API_TOKEN,
             self.HF_TOKEN,
             self.OCR_SPACE_API_KEY,
             self.LARA_ACCESS_KEY_ID,

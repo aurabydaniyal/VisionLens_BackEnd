@@ -15,7 +15,7 @@ services:
       - YOLO_CONFIG_DIR=/tmp/ultralytics
       - TMPDIR=/tmp
       - MPLCONFIGDIR=/tmp/mpl
-      - YOLO_MODEL_PATH=/app/models/yolov8n.onnx
+      - YOLO_MODEL_PATH=/app/models/yolo26s.onnx
     restart: unless-stopped
     mem_limit: 512m
     memswap_limit: 512m

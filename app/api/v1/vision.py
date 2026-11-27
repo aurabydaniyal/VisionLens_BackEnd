@@ -284,10 +284,10 @@ async def process_frame(
         gc.collect()
 
 
-async def _gemini_tap_fallback(
+async def _vision_tap_fallback(
     image_bytes: bytes, tap_x: float, tap_y: float, target_lang: str
 ) -> dict[str, Any] | None:
-    """Plus-only silent RAM crop -> Gemini 2.5 Flash visual identification fallback."""
+    """Plus-only silent RAM crop -> multimodal vision fallback (Cloudflare Workers AI -> Gemini)."""
     crop_bytes = await asyncio.to_thread(crop_around_tap, image_bytes, tap_x, tap_y)
     lang_name = get_language_name(target_lang)
     prompt = (
@@ -301,7 +301,7 @@ async def _gemini_tap_fallback(
         user_prompt=prompt,
         image_bytes=crop_bytes,
         mime_type="image/jpeg",
-        max_tokens=200,
+        max_tokens=220,
     )
     del crop_bytes
     if not raw:
@@ -334,7 +334,7 @@ async def tap_identify(
     tap_y: float = Form(default=0.5, ge=0.0, le=1.0),
     current_user: User = Depends(get_current_user),
 ) -> TapIdentifyResponse:
-    """Tap-to-Identify using lazy-loaded yolov8n.onnx (~35ms) + Plus-only silent Gemini Vision fallback."""
+    """Tap-to-Identify using YOLO26 ONNX (full-frame + zoomed small-object pass) + Plus vision fallback."""
     settings = get_settings()
     target_lang = normalize_lang(current_user.output_language)
     direction = get_direction(target_lang)
@@ -361,7 +361,7 @@ async def tap_identify(
             )
             return TapIdentifyResponse(
                 status="identified",
-                source_engine="yolo_onnx",
+                source_engine="vision_core",
                 label=label,
                 raw_class=detection.raw_class,
                 categories=categories,
@@ -373,21 +373,21 @@ async def tap_identify(
                 quota=quota,
             )
 
-        # YOLOv8n missed or below 0.45 confidence
+        # Primary detector missed -> Plus tier tries silent visual fallback
         if current_user.plan_tier == "plus":
-            gemini_hit = await _gemini_tap_fallback(raw_bytes, tap_x, tap_y, target_lang)
+            ai_hit = await _vision_tap_fallback(raw_bytes, tap_x, tap_y, target_lang)
             raw_bytes = None
-            if gemini_hit:
+            if ai_hit:
                 box_w, box_h = 0.28, 0.28
                 bx = round(max(0.0, min(1.0 - box_w, tap_x - box_w / 2)), 4)
                 by = round(max(0.0, min(1.0 - box_h, tap_y - box_h / 2)), 4)
                 return TapIdentifyResponse(
                     status="identified",
-                    source_engine="gemini_vision",
-                    label=gemini_hit["label"],
-                    raw_class=gemini_hit["raw_class"],
-                    categories=gemini_hit["categories"],
-                    confidence=gemini_hit["confidence"],
+                    source_engine="vision_ai",
+                    label=ai_hit["label"],
+                    raw_class=ai_hit["raw_class"],
+                    categories=ai_hit["categories"],
+                    confidence=ai_hit["confidence"],
                     bbox=[bx, by, box_w, box_h],
                     direction=direction,
                     more_info_available=True,
@@ -397,7 +397,7 @@ async def tap_identify(
 
             return TapIdentifyResponse(
                 status="uncertain",
-                source_engine="gemini_vision",
+                source_engine="vision_ai",
                 message=get_localized_message("object_uncertain_plus", target_lang),
                 direction=direction,
                 more_info_available=False,
@@ -408,7 +408,7 @@ async def tap_identify(
         raw_bytes = None
         return TapIdentifyResponse(
             status="uncertain",
-            source_engine="yolo_onnx",
+            source_engine="vision_core",
             message=get_localized_message("object_uncertain_lite", target_lang),
             direction=direction,
             more_info_available=False,

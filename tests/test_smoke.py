@@ -796,4 +796,25 @@ def test_yolo26_small_object_selection_cloudflare_vision_payload_and_long_chunki
     assert user_parts[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
 
 
+def test_lensy_formatting_and_concise_vs_detailed_prompt_rules():
+    from app.api.v1.lensy import _wants_detailed_response
+    from app.services.lensy_knowledge import build_lensy_system_prompt, get_strict_identity_reply
+
+    concise_prompt = build_lensy_system_prompt("en", "", is_detailed=False)
+    assert "### Section Title" in concise_prompt
+    assert "summarized, simple, and strictly to the point" in concise_prompt
+
+    detailed_prompt = build_lensy_system_prompt("en", "", is_detailed=True)
+    assert "descriptive breakdown" in detailed_prompt
+
+    assert _wants_detailed_response("What is this?") is False
+    assert _wants_detailed_response("Explain this in detail please") is True
+    assert _wants_detailed_response("اس کی تفصیل بتائیں") is True
+
+    identity = get_strict_identity_reply("en")
+    assert "### " in identity
+    assert "**" in identity
+
+
+
 

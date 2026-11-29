@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import gc
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from uuid import UUID
@@ -104,6 +105,18 @@ async def _get_or_create_session(
     return new_session
 
 
+_DETAILED_INTENT_RE = re.compile(
+    r"\b(in\s+detail|detailed|detail(?:s|ed)?|in\s+depth|deep\s+dive|thorough(?:ly)?|elaborate|step\s+by\s+step|explain\s+(?:fully|everything)|comprehensive)\b"
+    r"|تفصیل|مفصل|بالتفصيل|detaylı|详细",
+    re.IGNORECASE,
+)
+
+
+def _wants_detailed_response(user_text: str) -> bool:
+    """Detect whether the user explicitly asked for a detailed / descriptive answer."""
+    return bool(_DETAILED_INTENT_RE.search(user_text or ""))
+
+
 async def _generate_lensy_reply(
     db: AsyncSession,
     user: User,
@@ -111,6 +124,7 @@ async def _generate_lensy_reply(
     user_text: str,
     image_bytes: Optional[bytes] = None,
     image_mime: str = "image/jpeg",
+    detailed_mode: bool = False,
 ) -> tuple[str, list[str]]:
     """Core Lensy AI response generator with strict identity lock, anti-injection & dual-scope RAG."""
     target_lang = normalize_lang(user.output_language)
@@ -133,7 +147,8 @@ async def _generate_lensy_reply(
     rag_context = wrap_untrusted_rag_chunks(
         [(chunk.source_name, chunk.content) for chunk in retrieved]
     )
-    system_prompt = build_lensy_system_prompt(target_lang, rag_context)
+    is_detailed = detailed_mode or _wants_detailed_response(user_text)
+    system_prompt = build_lensy_system_prompt(target_lang, rag_context, is_detailed=is_detailed)
 
     # 4. Load recent conversation history (last 10 turns)
     hist_stmt = (
@@ -274,6 +289,7 @@ async def more_info_handoff(
         user=current_user,
         session=session,
         user_text=prompt_text,
+        detailed_mode=True,
     )
 
     assistant_msg = ChatMessage(
